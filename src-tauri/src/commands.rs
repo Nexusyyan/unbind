@@ -8,23 +8,34 @@ use crate::CliAction;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
+use unbind_core::dev_cache::{
+    clean_dev_caches as core_clean_dev_caches, scan_dev_caches as core_scan_dev_caches,
+};
 use unbind_core::discovery::icon::IconCache;
 use unbind_core::discovery::size::resolve_missing_sizes_batched;
 use unbind_core::discovery::{
     discover_all_apps_with_cache, open_in_explorer, open_in_regedit, open_url,
 };
 use unbind_core::export::export_apps_list;
+#[cfg(target_os = "macos")]
+use unbind_core::homebrew::{
+    check_homebrew_updates as core_check_pkg_updates,
+    run_homebrew_upgrade as core_run_pkg_upgrade,
+};
 use unbind_core::ipc::WorkerRequest;
+#[cfg(windows)]
+use unbind_core::models::{AppKind, InstallScope};
 use unbind_core::models::{
-    ActiveTrackSession, AppKind, AppSettings, BackupEntry, CleanupOptions, CleanupReport,
-    CoreError, EtwCaptureResult, EtwSessionStats, ExportFormat, InstallScope, InstallTrace,
-    InstalledApp, LeftoverItem, LockingProcessInfo, OperationLogEntry, PendingUpdateOutcome,
-    PortableApp, RunningProcessInfo, ShellIntegrationStatus, ShortcutLocation, StartupItem,
-    SystemStatus, TrackMode, UninstallExecutionResult, UpdateCheckResult, UpdateProgressEvent,
-    UpdateStage, UpdateStateSnapshot, WingetCheckResult, WingetUpgradeResult,
+    ActiveTrackSession, AppSettings, BackupEntry, CleanupOptions, CleanupReport, CoreError,
+    DevCacheCleanOptions, DevCacheCleanReport, DevCacheCleanTarget, DevCacheScanResult,
+    EtwCaptureResult, EtwSessionStats, ExportFormat, InstallTrace, InstalledApp, LeftoverItem,
+    LockingProcessInfo, OperationLogEntry, PendingUpdateOutcome, PortableApp, RunningProcessInfo,
+    ShellIntegrationStatus, ShortcutLocation, StartupItem, SystemStatus, TrackMode,
+    UninstallExecutionResult, UpdateCheckResult, UpdateProgressEvent, UpdateStage,
+    UpdateStateSnapshot, WingetCheckResult, WingetUpgradeResult,
 };
 use unbind_core::portable::AppStorage;
 use unbind_core::portable_apps::{
@@ -57,9 +68,9 @@ use unbind_core::updater::{
     check_github_release, consume_update_outcome as core_consume_update_outcome,
     download_and_stage_update, UPDATE_CANCELLED_CODE,
 };
+#[cfg(not(target_os = "macos"))]
 use unbind_core::winget::{
-    check_winget_updates as core_check_winget_updates,
-    run_winget_upgrade as core_run_winget_upgrade,
+    check_winget_updates as core_check_pkg_updates, run_winget_upgrade as core_run_pkg_upgrade,
 };
 use uuid::Uuid;
 
@@ -71,6 +82,7 @@ pub struct AppState {
     pub tracker: TrackerManager,
     pub elevation: ElevationBridge,
     pub size_scan_gen: Arc<AtomicU64>,
+    pub dev_cache_cancel: Arc<AtomicBool>,
     pub pending_cli_action: Mutex<Option<CliAction>>,
     pub tray: TrayRuntimeState,
     pub updates: Arc<UpdateRuntimeState>,
@@ -86,6 +98,7 @@ impl AppState {
             tracker: TrackerManager::new(),
             elevation: ElevationBridge::new(),
             size_scan_gen: Arc::new(AtomicU64::new(0)),
+            dev_cache_cancel: Arc::new(AtomicBool::new(false)),
             pending_cli_action: Mutex::new(initial_cli_action),
             tray: TrayRuntimeState::new(),
             updates: Arc::new(UpdateRuntimeState::new()),
@@ -103,13 +116,18 @@ impl AppState {
 #[tauri::command]
 pub fn get_system_status(state: State<'_, AppState>) -> SystemStatus {
     let storage = state.current_storage();
+    let os_version = unbind_core::get_os_version_string();
     SystemStatus {
         is_elevated: is_process_elevated(),
         worker_connected: state.elevation.is_worker_connected(),
         portable_mode: storage.portable_mode,
         data_dir: storage.data_dir.to_string_lossy().to_string(),
-        windows_version: unbind_core::get_windows_version_string(),
+        windows_version: os_version.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: unbind_core::get_platform_kind(),
+        os_version,
+        arch: unbind_core::get_host_arch(),
+        capabilities: unbind_core::get_platform_capabilities(),
     }
 }
 
@@ -184,6 +202,16 @@ pub fn execute_tray_action(
                 "tray://navigate",
                 TrayNavigatePayload {
                     target: "apps".to_string(),
+                },
+            );
+        }
+        "nav:devcache" => {
+            tray::show_main_window(&app_handle);
+            let _ = app_handle.emit_to(
+                "main",
+                "tray://navigate",
+                TrayNavigatePayload {
+                    target: "devcache".to_string(),
                 },
             );
         }
@@ -365,8 +393,11 @@ pub async fn run_uninstall(
     quiet: bool,
 ) -> Result<UninstallExecutionResult, String> {
     let storage = state.current_storage();
+    #[cfg(windows)]
     let needs_elev = app.kind != AppKind::StoreApp
         && (app.scope == InstallScope::Machine || app.registry_hive.eq_ignore_ascii_case("HKLM"));
+    #[cfg(not(windows))]
+    let needs_elev = false;
 
     let res = if needs_elev && !is_process_elevated() {
         let val = state
@@ -886,14 +917,20 @@ pub async fn restore_registry_backup(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(&path);
+    let ok_msg = if cfg!(target_os = "macos") {
+        "Restored .plist.json backup"
+    } else {
+        "Imported .reg backup into Windows Registry"
+    };
+    let fail_msg = if cfg!(target_os = "macos") {
+        "Failed to restore .plist.json backup"
+    } else {
+        "Failed to restore .reg backup"
+    };
     let _ = storage.append_log(
         "restore_backup",
         filename,
-        if res.is_ok() {
-            "Imported .reg backup into Windows Registry"
-        } else {
-            "Failed to restore .reg backup"
-        },
+        if res.is_ok() { ok_msg } else { fail_msg },
         res.is_ok(),
     );
     res.map_err(|e| e.to_string())
@@ -1325,7 +1362,7 @@ pub async fn check_winget_updates(
         let guard = state.apps_cache.lock().map_err(|e| e.to_string())?;
         guard.clone()
     };
-    tauri::async_runtime::spawn_blocking(move || core_check_winget_updates(&apps_snapshot))
+    tauri::async_runtime::spawn_blocking(move || core_check_pkg_updates(&apps_snapshot))
         .await
         .map_err(|e| e.to_string())
 }
@@ -1340,17 +1377,93 @@ pub async fn run_winget_upgrade(
     let pid_clone = package_id.clone();
     let name_clone = app_name.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        core_run_winget_upgrade(&pid_clone, &name_clone)
+        core_run_pkg_upgrade(&pid_clone, &name_clone)
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
 
+    let action = if cfg!(target_os = "macos") {
+        "homebrew_upgrade"
+    } else {
+        "winget_upgrade"
+    };
     let _ = storage.append_log(
-        "winget_upgrade",
+        action,
         &app_name,
         &format!("{} -> {}", package_id, res.message),
         res.success,
     );
     Ok(res)
+}
+
+#[tauri::command]
+pub async fn scan_dev_caches(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    include_workspace: bool,
+    workspace_roots: Vec<String>,
+) -> Result<DevCacheScanResult, String> {
+    state.dev_cache_cancel.store(false, Ordering::SeqCst);
+    let cancel_flag = Arc::clone(&state.dev_cache_cancel);
+    tauri::async_runtime::spawn_blocking(move || {
+        core_scan_dev_caches(
+            include_workspace,
+            &workspace_roots,
+            &cancel_flag,
+            |progress| {
+                let _ = app_handle.emit("devcache://progress", &progress);
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn cancel_dev_cache_scan(state: State<'_, AppState>) {
+    state.dev_cache_cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub async fn clean_dev_caches(
+    state: State<'_, AppState>,
+    targets: Vec<DevCacheCleanTarget>,
+    options: DevCacheCleanOptions,
+) -> Result<DevCacheCleanReport, String> {
+    let storage = state.current_storage();
+    let needs_elev = targets.iter().any(|t| t.requires_elevation);
+
+    let report = if needs_elev && !is_process_elevated() {
+        let val = state
+            .elevation
+            .execute(WorkerRequest::CleanDevCaches {
+                targets,
+                options: options.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+        serde_json::from_value::<DevCacheCleanReport>(val).map_err(|e| e.to_string())?
+    } else {
+        let opts = options.clone();
+        tauri::async_runtime::spawn_blocking(move || core_clean_dev_caches(&targets, &opts))
+            .await
+            .map_err(|e| e.to_string())?
+    };
+
+    let mode = if options.use_recycle_bin {
+        "Trash"
+    } else {
+        "Permanent"
+    };
+    let summary = format!(
+        "[{}] Cleaned {} cache item(s) ({} failed, freed {} bytes)",
+        mode, report.succeeded, report.failed, report.freed_bytes
+    );
+    let _ = storage.append_log(
+        "clean_dev_caches",
+        "Developer Caches",
+        &summary,
+        report.failed == 0,
+    );
+    Ok(report)
 }

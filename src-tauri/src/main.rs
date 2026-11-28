@@ -1,12 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
 use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     // Self-update helper mode: runs from a temporary copy of the binary, waits for the main
-    // app & elevated worker to exit, atomically swaps the executable, and relaunches Unbind.
+    // app and elevated worker to exit, atomically swaps the executable/bundle, and relaunches Unbind.
     // Must exit before touching Tauri, WebView2, or the single-instance lock.
     if args.iter().any(|a| a == "--apply-update") {
         let code = unbind_lib::self_update::run_apply_update_from_args(&args);
@@ -14,18 +15,18 @@ fn main() {
     }
 
     // Dual-mode single-binary support: when spawned with `--elevated-worker`,
-    // immediately enter the headless Named Pipe worker loop without touching WebView2/Tauri
-    // or the GUI single-instance mutex.
+    // immediately enter the headless Named Pipe (Windows) or Unix Domain Socket (macOS)
+    // worker loop without touching Tauri or the GUI single-instance lock.
     if args.iter().any(|a| a == "--elevated-worker") {
-        let mut pipe = String::new();
+        let mut endpoint = String::new();
         let mut token = String::new();
         let mut parent_pid: u32 = 0;
 
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
-                "--pipe" if i + 1 < args.len() => {
-                    pipe = args[i + 1].clone();
+                "--pipe" | "--socket" if i + 1 < args.len() => {
+                    endpoint = args[i + 1].clone();
                     i += 2;
                 }
                 "--token" if i + 1 < args.len() => {
@@ -40,14 +41,15 @@ fn main() {
             }
         }
 
-        if !pipe.is_empty() && !token.is_empty() {
-            let _ = unbind_core::ipc::run_elevated_worker(&pipe, &token, parent_pid);
+        if !endpoint.is_empty() && !token.is_empty() {
+            let _ = unbind_core::ipc::run_elevated_worker(&endpoint, &token, parent_pid);
         }
         return;
     }
 
-    // If the user explicitly launched the UI as Administrator, isolate WebView2 user data dir
-    // to prevent Windows 11 Administrator Protection EBWebView permission lockouts.
+    // If the user explicitly launched the UI as Administrator on Windows, isolate WebView2
+    // user data dir to prevent Windows 11 Administrator Protection EBWebView lockouts.
+    #[cfg(windows)]
     if unbind_core::safety::is_process_elevated()
         && std::env::var("WEBVIEW2_USER_DATA_FOLDER").is_err()
     {

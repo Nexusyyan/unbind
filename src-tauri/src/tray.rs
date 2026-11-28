@@ -7,6 +7,7 @@ use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
+use unbind_core::models::PlatformKind;
 use unbind_core::safety::is_process_elevated;
 
 pub const TRAY_ID: &str = "unbind-tray";
@@ -102,6 +103,7 @@ pub struct TraySnapshot {
     pub resolved_locale: String,
     pub theme: String,
     pub close_to_tray: bool,
+    pub platform: PlatformKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,7 +127,38 @@ fn system_prefers_chinese() -> bool {
     (lang_id & 0x03ff) == 0x04
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn system_prefers_chinese() -> bool {
+    if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+    {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                let cleaned = line
+                    .trim()
+                    .trim_matches(|c| c == '(' || c == ')' || c == ',' || c == '"')
+                    .trim();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                return cleaned.to_ascii_lowercase().starts_with("zh");
+            }
+        }
+    }
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            let lower = val.trim().to_ascii_lowercase();
+            if !lower.is_empty() {
+                return lower.starts_with("zh");
+            }
+        }
+    }
+    false
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn system_prefers_chinese() -> bool {
     false
 }
@@ -159,6 +192,14 @@ pub fn format_tray_tooltip(locale: &str, active_track_count: usize) -> String {
             {
                 return tpl.replace("{count}", &active_track_count.to_string());
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(tip) = val
+            .get("tray")
+            .and_then(|t| t.get("tooltipMac"))
+            .and_then(|v| v.as_str())
+        {
+            return tip.to_string();
         }
         if let Some(tip) = val
             .get("tray")
@@ -205,6 +246,7 @@ pub fn build_tray_snapshot(app: &AppHandle, state: &AppState) -> TraySnapshot {
         resolved_locale: resolved,
         theme: settings.theme,
         close_to_tray: settings.close_to_tray,
+        platform: unbind_core::get_platform_kind(),
     }
 }
 
@@ -403,10 +445,22 @@ pub fn show_tray_menu_at(app: &AppHandle, anchor: Option<(i32, i32)>) {
 
         let (click_x, click_y) = match anchor {
             Some((cx, cy)) => (cx, cy),
-            None => (
-                wa.position.x + wa.size.width as i32 - (12.0 * scale).round() as i32,
-                wa.position.y + wa.size.height as i32 + (4.0 * scale).round() as i32,
-            ),
+            None => {
+                #[cfg(target_os = "macos")]
+                {
+                    (
+                        wa.position.x + wa.size.width as i32 - (12.0 * scale).round() as i32,
+                        wa.position.y - (4.0 * scale).round() as i32,
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    (
+                        wa.position.x + wa.size.width as i32 - (12.0 * scale).round() as i32,
+                        wa.position.y + wa.size.height as i32 + (4.0 * scale).round() as i32,
+                    )
+                }
+            }
         };
 
         let (pos_x, pos_y) = compute_tray_popup_position(
@@ -471,6 +525,23 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             let app = tray.app_handle();
+            #[cfg(target_os = "macos")]
+            {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left | MouseButton::Right,
+                    button_state: MouseButtonState::Up,
+                    position,
+                    ..
+                } = event
+                {
+                    toggle_tray_menu_at(
+                        app,
+                        position.x.round() as i32,
+                        position.y.round() as i32,
+                    );
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             match event {
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
@@ -499,6 +570,21 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
         });
 
+    #[cfg(target_os = "macos")]
+    {
+        match tauri::image::Image::from_bytes(include_bytes!("../icons/tray-macos-template.png")) {
+            Ok(icon) => {
+                builder = builder.icon(icon).icon_as_template(true);
+            }
+            Err(_) => {
+                if let Some(icon) = app.default_window_icon() {
+                    builder = builder.icon(icon.clone());
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
@@ -542,11 +628,24 @@ mod tests {
         assert!(en.contains("Unbind"));
         assert!(zh.contains("Unbind"));
         assert_ne!(en, zh);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!en.contains("Windows"));
+            assert!(!zh.contains("Windows"));
+        }
 
         let en_track = format_tray_tooltip("en", 2);
         let zh_track = format_tray_tooltip("zh-CN", 2);
         assert!(en_track.contains('2'));
         assert!(zh_track.contains('2'));
         assert_ne!(en_track, zh_track);
+    }
+
+    #[test]
+    fn tray_position_anchors_cleanly_below_macos_top_menu_bar() {
+        // Retina 2x macOS display: top menu bar ends at physical y=74, click at y=30
+        let (x, y) = compute_tray_popup_position(2800, 30, 528, 760, 0, 74, 3024, 1890, 2.0);
+        assert_eq!(x, 3024 - 528);
+        assert_eq!(y, 74 + 4);
     }
 }

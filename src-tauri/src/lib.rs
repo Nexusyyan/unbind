@@ -249,16 +249,33 @@ pub fn run(initial_cli_action: Option<CliAction>) {
             commands::install_staged_update,
             commands::consume_update_outcome,
             commands::take_pending_cli_action,
+            commands::scan_dev_caches,
+            commands::cancel_dev_cache_scan,
+            commands::clean_dev_caches,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Unbind");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::Exit => {
             unbind_core::ipc::worker_etw_manager().stop_all_sessions();
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.elevation.shutdown();
             }
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                tray::show_main_window(app_handle);
+            } else if let Some(win) = app_handle.get_webview_window("main") {
+                if !win.is_visible().unwrap_or(true) {
+                    tray::show_main_window(app_handle);
+                }
+            }
+        }
+        _ => {}
     });
 }
