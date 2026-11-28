@@ -7,20 +7,24 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.5.0; defaults to v<version> from Cargo.toml)'
+        description: 'Release tag (e.g. v0.6.0; defaults to v<version> from Cargo.toml)'
         required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
-    name: Build & Publish Portable Windows Release
+  build-windows:
+    name: Build Windows Release (x86_64)
     runs-on: windows-latest
     defaults:
       run:
         shell: pwsh
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      portable_zip: ${{ steps.package.outputs.portable_zip }}
+      standalone_exe: ${{ steps.package.outputs.standalone_exe }}
 
     steps:
       - name: Checkout repository
@@ -48,7 +52,7 @@ jobs:
           }
 
           if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
-            throw "Invalid release tag '$tag'. Expected format like v0.3.0"
+            throw "Invalid release tag '$tag'. Expected format like v0.6.0"
           }
 
           Write-Host "Resolved release tag: $tag"
@@ -80,26 +84,45 @@ jobs:
 
       - name: Verify pure ASCII source files
         run: |
-          $nonAscii = @()
-          Get-ChildItem -Recurse -File -Include *.rs,*.ts,*.tsx | Where-Object {
-            $_.FullName -notmatch '\\(target|node_modules|dist|\.git)\\'
-          } | ForEach-Object {
-            $bytes = [System.IO.File]::ReadAllBytes($_.FullName)
-            if ($bytes | Where-Object { $_ -gt 127 }) {
-              $nonAscii += $_.FullName
+          $script = @'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const exts = new Set([".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".ps1", ".yml", ".yaml"]);
+          const skip = new Set(["target", "node_modules", "dist", ".git", "release-artifacts", "release-stage"]);
+          const violations = [];
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.isDirectory()) {
+                if (!skip.has(entry.name)) walk(path.join(dir, entry.name));
+              } else if (entry.isFile() && exts.has(path.extname(entry.name).toLowerCase())) {
+                const full = path.join(dir, entry.name);
+                const buf = fs.readFileSync(full);
+                for (let i = 0; i < buf.length; i++) {
+                  if (buf[i] > 127) {
+                    violations.push(full);
+                    break;
+                  }
+                }
+              }
             }
           }
-          if ($nonAscii.Count -gt 0) {
-            Write-Error ("Non-ASCII characters found in: " + ($nonAscii -join ", "))
-            exit 1
+          walk(".");
+          if (violations.length > 0) {
+            console.error("Non-ASCII characters found:\n" + violations.join("\n"));
+            process.exit(1);
           }
-          Write-Host "OK: all *.rs, *.ts, *.tsx source files are pure ASCII"
+          console.log("OK: all source files are pure 7-bit ASCII");
+          '@
+          $script | node -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run quality gates
         run: |
           pnpm typecheck
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -114,7 +137,7 @@ jobs:
             throw 'Expected target/release/unbind.exe was not produced'
           }
 
-      - name: Package portable ZIP, standalone EXE, and SHA256SUMS
+      - name: Package portable ZIP and standalone EXE
         id: package
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
@@ -148,83 +171,275 @@ jobs:
 
           Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath (Join-Path $outDir $portableZipName) -CompressionLevel Optimal
 
-          $zipHash = (Get-FileHash -Algorithm SHA256 (Join-Path $outDir $portableZipName)).Hash.ToLowerInvariant()
-          $exeHash = (Get-FileHash -Algorithm SHA256 (Join-Path $outDir $standaloneName)).Hash.ToLowerInvariant()
-
-          $sumsContent = "$zipHash  $portableZipName`n$exeHash  $standaloneName`n"
-          [System.IO.File]::WriteAllText(
-            (Join-Path (Resolve-Path $outDir).Path 'SHA256SUMS.txt'),
-            $sumsContent,
-            $utf8NoBom
-          )
-
           Get-ChildItem $outDir | ForEach-Object {
             Write-Host ("Artifact: {0} ({1:N2} MB)" -f $_.Name, ($_.Length / 1MB))
           }
-          Write-Host "SHA256SUMS.txt:"
-          Write-Host $sumsContent
 
           "portable_zip=$portableZipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "standalone_exe=$standaloneName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "zip_sha256=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "exe_sha256=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Publish GitHub Release
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: unbind-windows
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Release (aarch64)
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      macos_dmg: ${{ steps.package.outputs.macos_dmg }}
+      macos_tarball: ${{ steps.package.outputs.macos_tarball }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG:-}" ]]; then
+            TAG="$(printf '%s' "${INPUT_TAG}" | tr -d '[:space:]')"
+          else
+            VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+            if [[ -z "${VERSION}" ]]; then
+              echo "Failed to read version from Cargo.toml" >&2
+              exit 1
+            fi
+            TAG="v${VERSION}"
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag '${TAG}'. Expected format like v0.6.0" >&2
+            exit 1
+          fi
+
+          echo "Resolved release tag: ${TAG}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify pure ASCII source files
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const exts = new Set([".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".ps1", ".yml", ".yaml"]);
+          const skip = new Set(["target", "node_modules", "dist", ".git", "release-artifacts", "release-stage"]);
+          const violations = [];
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.isDirectory()) {
+                if (!skip.has(entry.name)) walk(path.join(dir, entry.name));
+              } else if (entry.isFile() && exts.has(path.extname(entry.name).toLowerCase())) {
+                const full = path.join(dir, entry.name);
+                const buf = fs.readFileSync(full);
+                for (let i = 0; i < buf.length; i++) {
+                  if (buf[i] > 127) {
+                    violations.push(full);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          walk(".");
+          if (violations.length > 0) {
+            console.error("Non-ASCII characters found:\n" + violations.join("\n"));
+            process.exit(1);
+          }
+          console.log("OK: all source files are pure 7-bit ASCII");
+          EOF
+
+      - name: Run quality gates
+        run: |
+          pnpm typecheck
+          pnpm test
+          pnpm build
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build macOS app bundle
+        run: pnpm tauri build --bundles app
+
+      - name: Ad-hoc sign, verify, and package macOS artifacts
+        id: package
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          OUT_DIR="release-artifacts"
+          DMG_STAGE="release-stage-dmg"
+          APP_BUNDLE="target/release/bundle/macos/Unbind.app"
+
+          if [[ ! -d "${APP_BUNDLE}" ]]; then
+            echo "Expected app bundle not found: ${APP_BUNDLE}" >&2
+            exit 1
+          fi
+
+          codesign --force --deep --sign - "${APP_BUNDLE}"
+          codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+
+          rm -rf "${OUT_DIR}" "${DMG_STAGE}"
+          mkdir -p "${OUT_DIR}" "${DMG_STAGE}"
+
+          DMG_NAME="unbind-${TAG}-aarch64-macos.dmg"
+          TARBALL_NAME="unbind-${TAG}-aarch64-macos.app.tar.gz"
+
+          # Stage verified ad-hoc signed Unbind.app + /Applications symlink and build UDZO DMG
+          # directly with hdiutil (avoids Finder AppleScript timeouts on headless macOS runners).
+          cp -a "${APP_BUNDLE}" "${DMG_STAGE}/Unbind.app"
+          codesign --verify --deep --strict "${DMG_STAGE}/Unbind.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create -volname "Unbind" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${OUT_DIR}/${DMG_NAME}"
+          rm -rf "${DMG_STAGE}"
+
+          COPYFILE_DISABLE=1 tar -C "target/release/bundle/macos" -czf "${OUT_DIR}/${TARBALL_NAME}" "Unbind.app"
+
+          ls -lh "${OUT_DIR}"
+          echo "macos_dmg=${DMG_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "macos_tarball=${TARBALL_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: unbind-macos
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: unbind-windows
+          path: release-artifacts
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: unbind-macos
+          path: release-artifacts
+
+      - name: Generate unified SHA256SUMS and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          PORTABLE_ZIP: ${{ steps.package.outputs.portable_zip }}
-          STANDALONE_EXE: ${{ steps.package.outputs.standalone_exe }}
-          ZIP_SHA256: ${{ steps.package.outputs.zip_sha256 }}
-          EXE_SHA256: ${{ steps.package.outputs.exe_sha256 }}
+          WIN_TAG: ${{ needs.build-windows.outputs.tag }}
+          MAC_TAG: ${{ needs.build-macos.outputs.tag }}
+          PORTABLE_ZIP: ${{ needs.build-windows.outputs.portable_zip }}
+          STANDALONE_EXE: ${{ needs.build-windows.outputs.standalone_exe }}
+          MACOS_DMG: ${{ needs.build-macos.outputs.macos_dmg }}
+          MACOS_TARBALL: ${{ needs.build-macos.outputs.macos_tarball }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = $env:RELEASE_TAG
-          $zipPath = Join-Path 'release-artifacts' $env:PORTABLE_ZIP
-          $exePath = Join-Path 'release-artifacts' $env:STANDALONE_EXE
-          $sumsPath = Join-Path 'release-artifacts' 'SHA256SUMS.txt'
+          set -euo pipefail
 
-          $notesTemplate = @'
+          if [[ "${WIN_TAG}" != "${MAC_TAG}" ]]; then
+            echo "Tag mismatch between Windows (${WIN_TAG}) and macOS (${MAC_TAG})" >&2
+            exit 1
+          fi
+          TAG="${WIN_TAG}"
+
+          OUT_DIR="release-artifacts"
+          for f in "${PORTABLE_ZIP}" "${STANDALONE_EXE}" "${MACOS_DMG}" "${MACOS_TARBALL}"; do
+            if [[ ! -f "${OUT_DIR}/${f}" ]]; then
+              echo "Missing expected release artifact: ${OUT_DIR}/${f}" >&2
+              exit 1
+            fi
+          done
+
+          (
+            cd "${OUT_DIR}"
+            sha256sum "${PORTABLE_ZIP}" "${STANDALONE_EXE}" "${MACOS_DMG}" "${MACOS_TARBALL}" > SHA256SUMS.txt
+          )
+
+          ZIP_SHA256="$(awk -v f="${PORTABLE_ZIP}" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
+          EXE_SHA256="$(awk -v f="${STANDALONE_EXE}" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
+          DMG_SHA256="$(awk -v f="${MACOS_DMG}" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
+          TAR_SHA256="$(awk -v f="${MACOS_TARBALL}" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
+
+          echo "Unified SHA256SUMS.txt:"
+          cat "${OUT_DIR}/SHA256SUMS.txt"
+
+          cat > release-notes.md <<EOF
           ### Downloads
 
-          | Package | Description | SHA-256 |
-          | --- | --- | --- |
-          | `__PORTABLE_ZIP__` | **Portable bundle** (`unbind.exe` + `portable.json` + `LICENSE`). Extract and run; all settings, backups, traces, and logs stay inside `./unbind-data`. | `__ZIP_SHA256__` |
-          | `__STANDALONE_EXE__` | **Standalone executable**. Run directly; stores app data in `%LOCALAPPDATA%\Unbind` (or toggle Portable Mode anytime in Settings). | `__EXE_SHA256__` |
+          | Platform | Package | Description | SHA-256 |
+          | --- | --- | --- | --- |
+          | Windows (x86_64) | \`${PORTABLE_ZIP}\` | **Portable bundle** (\`unbind.exe\` + \`portable.json\` + \`LICENSE\`). Extract and run; all settings, backups, traces, and logs stay inside \`./unbind-data\`. | \`${ZIP_SHA256}\` |
+          | Windows (x86_64) | \`${STANDALONE_EXE}\` | **Standalone executable**. Run directly; stores app data in \`%LOCALAPPDATA%\\Unbind\` (or toggle Portable Mode anytime in Settings). | \`${EXE_SHA256}\` |
+          | macOS (Apple Silicon) | \`${MACOS_DMG}\` | **Disk image installer** (macOS 13+). Drag \`Unbind.app\` into \`/Applications\`. Ad-hoc signed. | \`${DMG_SHA256}\` |
+          | macOS (Apple Silicon) | \`${MACOS_TARBALL}\` | **App bundle archive** (\`Unbind.app\`), also used by the verified in-app self-updater. | \`${TAR_SHA256}\` |
 
-          > Built transparently from source via GitHub Actions (`windows-latest`). Verify downloads against `SHA256SUMS.txt`.
-          '@
-          $notes = $notesTemplate.
-            Replace('__PORTABLE_ZIP__', $env:PORTABLE_ZIP).
-            Replace('__ZIP_SHA256__', $env:ZIP_SHA256).
-            Replace('__STANDALONE_EXE__', $env:STANDALONE_EXE).
-            Replace('__EXE_SHA256__', $env:EXE_SHA256)
+          > Built transparently from source via GitHub Actions (\`windows-latest\` and \`macos-latest\`). Verify downloads against \`SHA256SUMS.txt\`.
+          > On macOS, builds are ad-hoc signed without Apple notarization; if Gatekeeper blocks first launch, run \`xattr -dr com.apple.quarantine /Applications/Unbind.app\`.
+          EOF
 
-          $prevEap = $ErrorActionPreference
-          $ErrorActionPreference = 'Continue'
-          gh release view $tag 2>&1 | Out-Null
-          $releaseExists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = $prevEap
+          ASSETS=(
+            "${OUT_DIR}/${PORTABLE_ZIP}"
+            "${OUT_DIR}/${STANDALONE_EXE}"
+            "${OUT_DIR}/${MACOS_DMG}"
+            "${OUT_DIR}/${MACOS_TARBALL}"
+            "${OUT_DIR}/SHA256SUMS.txt"
+          )
 
-          if ($releaseExists) {
-            Write-Host "Release $tag already exists; uploading updated assets..."
-            gh release upload $tag $zipPath $exePath $sumsPath --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title "Unbind $tag" --notes $notes
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "Creating GitHub Release $tag..."
-            $cmdArgs = @(
-              'release', 'create', $tag,
-              $zipPath, $exePath, $sumsPath,
-              '--title', "Unbind $tag",
-              '--notes', $notes,
-              '--generate-notes',
-              '--target', $env:GITHUB_SHA
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading updated assets..."
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+            gh release edit "${TAG}" --title "Unbind ${TAG}" --notes-file release-notes.md
+          else
+            echo "Creating GitHub Release ${TAG}..."
+            CREATE_ARGS=(
+              release create "${TAG}"
+              "${ASSETS[@]}"
+              --title "Unbind ${TAG}"
+              --notes-file release-notes.md
+              --generate-notes
+              --target "${GITHUB_SHA}"
             )
-            if ($tag -match '-') {
-              $cmdArgs += '--prerelease'
-            }
-            & gh @cmdArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+            if [[ "${TAG}" == *-* ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh "${CREATE_ARGS[@]}"
+          fi

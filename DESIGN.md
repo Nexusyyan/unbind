@@ -1,3 +1,8 @@
+---
+preset: "custom"
+pinned: true
+---
+
 # Unbind Design System
 
 ## Direction
@@ -12,12 +17,12 @@
 
 ## Brand Identity & Logo
 
-- **Brand Name:** `Unbind` (`unbind.exe`, `unbind-core`, `com.unbind.desktop`)
+- **Brand Name:** `Unbind` (`unbind.exe` / `Unbind.app`, `unbind-core`, `com.unbind.desktop`)
 - **Master Asset:** `src-tauri/icons/logo.svg` (1024x1024 Swiss grid)
-- **Synced Exports:** `src-tauri/icons/{icon.ico, icon.png, 32x32.png, 64x64.png, 128x128.png, 128x128@2x.png}`, `public/favicon.svg`, `assets/social-preview.{svg,png}` (1280x640 GitHub Social Preview), and `src/components/BrandLogo.tsx` (used in `TitleBar.tsx` and `SettingsView.tsx`).
-- **Tile Geometry (Desktop/Taskbar):** Continuous luminous white squircle (`#FFFFFF` to `#F5F5F7`, `rx=224` on 1024 grid, 89% optical fill) with a hairline `rgba(24, 24, 27, 0.08)` rim so it sits cleanly on both light and dark taskbars.
+- **Synced Exports:** `src-tauri/icons/{icon.ico, icon.icns, icon.png, tray-macos-template.png, 32x32.png, 64x64.png, 128x128.png, 128x128@2x.png}` (macOS icons reproducibly generated via `scripts/generate-macos-icons.mjs`), `public/favicon.svg`, `assets/social-preview.{svg,png}` (1280x640 GitHub Social Preview), and `src/components/BrandLogo.tsx` (used in `TitleBar.tsx`, `TrayMenuApp.tsx`, and `SettingsView.tsx`).
+- **Tile Geometry (Desktop/Dock/Taskbar):** Continuous luminous white squircle (`#FFFFFF` to `#F5F5F7`, `rx=224` on 1024 grid, 89% optical fill) with a hairline `rgba(24, 24, 27, 0.08)` rim so it sits cleanly on both light and dark taskbars and Docks.
 - **Emblem Geometry (Decouple):** Twin point-symmetric architectural U-links rotated `-45deg`, cleanly offset along the diagonal release axis (`62px` negative-space channel on 1024 grid) -- deep charcoal primary link (`#27272A` -> `#141417`) and refined graphite secondary link (`#7B7B85` -> `#52525B`), expressing zero-trace software decoupling without generic trash-bin tropes.
-- **In-App Mark (`BrandLogo`):** Bare `17px x 17px` monochrome SVG (`currentColor`, `strokeWidth="2.35"`, secondary link at `opacity="0.52"`) adapting seamlessly to Light and Dark themes.
+- **In-App Mark (`BrandLogo`) & macOS Menu Bar Template (`tray-macos-template.png`):** Bare `17px x 17px` monochrome SVG (`currentColor`, `strokeWidth="2.35"`, secondary link at `opacity="0.52"`) adapting seamlessly to Light and Dark themes; macOS menu bar uses a `44x44` (`22pt@2x` Retina) pure-black `#000000` + alpha silhouette (`1.0` / `0.62` hierarchical alpha on transparent canvas) for native `icon_as_template(true)` tinting.
 
 ## Color Tokens
 
@@ -84,7 +89,7 @@ Canonical source: `src/index.css`
 
 ## Typography & Iconography
 
-- **Font Stack:** `"Segoe UI Variable Text", "Segoe UI", "Inter", "Microsoft YaHei UI", system-ui, sans-serif`
+- **Font Stack:** `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Inter", "Microsoft YaHei UI", system-ui, sans-serif`
 - **Scale:** `11px-11.5px` headers/meta, `12px-12.5px` controls/secondary, `13px` body/rows, `15px` modal headings, `17px` page titles (`-0.015em` tracking)
 - **Weights:** `400` body/inactive, `500` titles/names/active states (avoid heavy 700 bold)
 - **Numeric Discipline:** `.num-tabular` (`font-variant-numeric: tabular-nums`) mandatory on all versions, dates, sizes, counts, and PIDs
@@ -92,13 +97,25 @@ Canonical source: `src/index.css`
 
 ## Core Surface Patterns
 
+- **Platform-Aware Window Chrome & TitleBar (`TitleBar.tsx`):**
+  - **Windows:** Frameless transparent window (`decorations: false`, `transparent: true`) with subtle left `BrandLogo` + title + version badge, privilege pill, and custom Win32 `-` / `[]` / `x` controls.
+  - **macOS:** Native rounded window (`decorations: true`, `transparent: false`, `titleBarStyle: "Overlay"`, `hiddenTitle: true`, `trafficLightPosition: { x: 14, y: 19 }`) preserving clean opaque `#F9F9FA` / `#111113` chrome. Reserves a `pl-[78px]` left traffic-light safe zone with continuous `data-tauri-drag-region`, strictly omitting left-side brand/version clutter and Win32 min/max/close buttons; surfaces only quiet right-side utility controls (update pill when active, subtle privilege indicator when elevated worker is connected, `EN / ZH`, and Theme toggle).
+- **Navigation Discipline (6-Item macOS / 7-Item Windows Sidebar + Flat Secondary Tabs):**
+  - `Dev Caches` is a dedicated primary Sidebar item displaying a muted `.num-tabular` reclaimable-size badge (e.g. `14.2 GB`) once scanned.
+  - On **macOS**, `App Store` is folded into a filter pill inside `Installed Apps`, keeping the primary sidebar strictly at **6 items** (`Installed Apps`, `Dev Caches`, `System Tools`, `Install Tracker`, `Backups & Logs`, `Settings`).
+  - On **Windows**, the standalone `Microsoft Store` tab remains intact alongside `Dev Caches` (`7` primary items).
+  - Related utility views stay grouped under borderless flat secondary tabs with muted `.num-tabular` counts (`Startup Manager` / `Login & Background` | `Portable Apps` / `Standalone Apps` inside `ToolsView`; `Registry Backups` / `Plist Backups` | `Operation History` inside `BackupsView`).
+- **Developer Cache Scanner Surface (`DevCacheView.tsx`):**
+  - **Header & Summary KPI Strip:** Reclaimable total, safe-to-clean subtotal, and workspace artifact subtotal (`.num-tabular`), `Scan / Rescan` action with live streaming progress bar and `Cancel`, plus `Select Safe` / `Clear Selection` controls.
+  - **Flat Secondary Mode & Filter Strip:** Borderless mode tabs (`All` | `Toolchain & IDE` | `Workspace Artifacts`), staleness/safety filter pills (`Inactive > 30d`, `Inactive > 90d`, `Large > 500 MB`, `Safe Only`), floating hairline search (`.ui-search-float`), and a monospace Workspace Root chip bar synced with `SettingsView`.
+  - **Grouped Rows & Drill-Down:** Custom monochrome `.ui-checkbox` (disabled for `Advisory` items), monochrome ecosystem icon, name + monospace path, proportional `--bar-fill` bar, `.num-tabular` size, `Safe` / `Review` / `Active` / `Advisory` badge, expand chevron for per-project/per-model children (e.g. Xcode `DerivedData`, HuggingFace Hub), hover-reveal `Reveal in Finder / Explorer` icon, and `Copy Command` button for `Advisory` items (`docker system prune -af`).
+  - **Sticky Bottom Action Bar:** Appears on non-empty selection with selected count + reclaimable GB (`.num-tabular`), Trash vs Direct Permanent Delete toggle (explicit warning when permanent delete is active), and primary **`Clean Selected`** action opening a multi-line `ConfirmDialog`.
 - **Toolbar Ghost Button (`.ui-btn-ghost`):** `32px` height, `8px` radius, transparent at rest, `--bg-hover` on hover
 - **Primary Action Button (`.ui-btn-primary`):** Deep charcoal `--accent-primary` with `--accent-primary-fg`
 - **Hover-Reveal Destructive Buttons (`.ui-btn-danger-ghost` / `.ui-btn-danger-subtle`):** Neutral at rest, `180ms` ease-out wash to `--danger-bg-hover` + `--danger-text` on hover
 - **Custom Checkbox (`.ui-checkbox`):** Pure monochrome charcoal check & indeterminate dash (zero OS blue accent)
 - **Sortable Borderless Table Header:** Transparent header + single `1px` `--border-hairline` rule; clickable column headers highlight active field in `--text-primary` with `12px` `1.5px`-stroke sort arrow
-- **Confirmation & Preview Modals (`ConfirmDialog`, `BackupPreviewModal`, `DropActionModal`):** Replace all native browser `window.confirm` dialogs; `16px` radius, `Esc` dismissible, neutral confirmation footer with hover-reveal destructive button
+- **Confirmation & Preview Modals (`ConfirmDialog`, `BackupPreviewModal`, `DropActionModal`):** Replace all native browser `window.confirm` dialogs; `16px` radius, `Esc` dismissible, `whitespace-pre-line` scrollable multi-line detail list, neutral confirmation footer with hover-reveal destructive button
 - **Settings Auto-Save Pattern:** Every toggle and segmented switch persists immediately without a redundant Save button, surfacing a subtle quiet `Auto-saved` checkmark in the page header
-- **Navigation Discipline (6-Item Sidebar + Flat Secondary Tabs):** Keep the primary sidebar strictly at 6 items (`Installed Apps`, `Microsoft Store`, `System Tools`, `Install Tracker`, `Backups & Logs`, `Settings`); aggregate related utility views (`Startup Manager` | `Portable Apps` inside `ToolsView`, `Registry Backups` | `Operation History` inside `BackupsView`) using borderless flat secondary tabs with muted `.num-tabular` counts
-- **Custom System Tray Popover (`.tray-popover`):** Frameless transparent Tauri popup window (`tray-menu`, `264px` logical width including `8px` shadow inset, `14px` outer card radius -> `6px` group padding -> `8px` concentric item radius) styled strictly from `src/index.css` Light/Dark tokens with `--shadow-tray`, `140ms` ease-out entrance, live bilingual `EN / ZH` and `System / Light / Dark` inline segmented controls synced across both windows, active tracking indicator, full keyboard navigation, and hover-reveal destructive Quit action (`.tray-item-danger`)
-- **In-App Self-Update Surface (TitleBar Pill + Settings Update Panel):** Restrained monochrome titlebar pill appears only when an update is available, downloading, or verified ready (deep charcoal `--accent-primary` for `Restart to Update`, hairline `--bg-surface` for `Update vX.Y.Z` / live `.num-tabular` download percentage); Settings surfaces silent startup check toggle, inline progress bar (`--bg-track` + `--accent-primary` fill), cancel/retry actions, collapsible monospace release notes, and one-click `Restart to Update` backed by mandatory `SHA256SUMS.txt` + PE header verification and atomic rollback swap
+- **Custom System Tray / Menu Bar Popover (`.tray-popover`):** Frameless transparent Tauri popup window (`tray-menu`, `264px` logical width including `8px` shadow inset, `14px` outer card radius -> `6px` group padding -> `8px` concentric item radius) styled strictly from `src/index.css` Light/Dark tokens with `--shadow-tray`, `140ms` ease-out entrance, live bilingual `EN / ZH` and `System / Light / Dark` inline segmented controls synced across both windows, `Dev Caches` quick jump, active tracking indicator, full keyboard navigation, and hover-reveal destructive Quit action (`.tray-item-danger`). Anchors above the taskbar on Windows (right-click) and directly below the top Menu Bar on macOS (left-click on `tray-macos-template.png`).
+- **In-App Self-Update Surface (TitleBar Pill + Settings Update Panel):** Restrained monochrome titlebar pill appears only when an update is available, downloading, or verified ready (deep charcoal `--accent-primary` for `Restart to Update`, hairline `--bg-surface` for `Update vX.Y.Z` / live `.num-tabular` download percentage); Settings surfaces silent startup check toggle, inline progress bar (`--bg-track` + `--accent-primary` fill), cancel/retry actions, collapsible monospace release notes, and one-click `Restart to Update` backed by mandatory `SHA256SUMS.txt` + binary integrity verification (PE header on Windows; `Info.plist` bundle ID + Mach-O magic on macOS) and atomic rollback swap

@@ -15,11 +15,19 @@ concurrency:
 
 jobs:
   verify:
-    name: Build & Test (Windows)
-    runs-on: windows-latest
+    name: Build & Test (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows
+          - os: macos-latest
+            label: macOS
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
-        shell: pwsh
+        shell: bash
 
     steps:
       - name: Checkout repository
@@ -49,26 +57,53 @@ jobs:
 
       - name: Verify pure ASCII source files
         run: |
-          $nonAscii = @()
-          Get-ChildItem -Recurse -File -Include *.rs,*.ts,*.tsx | Where-Object {
-            $_.FullName -notmatch '\\(target|node_modules|dist|\.git)\\'
-          } | ForEach-Object {
-            $bytes = [System.IO.File]::ReadAllBytes($_.FullName)
-            if ($bytes | Where-Object { $_ -gt 127 }) {
-              $nonAscii += $_.FullName
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const exts = new Set([".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".ps1", ".yml", ".yaml"]);
+          const skip = new Set(["target", "node_modules", "dist", ".git", "release-artifacts", "release-stage"]);
+          const violations = [];
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.isDirectory()) {
+                if (!skip.has(entry.name)) walk(path.join(dir, entry.name));
+              } else if (entry.isFile() && exts.has(path.extname(entry.name).toLowerCase())) {
+                const full = path.join(dir, entry.name);
+                const buf = fs.readFileSync(full);
+                let line = 1;
+                let col = 1;
+                for (let i = 0; i < buf.length; i++) {
+                  const b = buf[i];
+                  if (b > 127) {
+                    violations.push(`${full}:${line}:${col} (0x${b.toString(16).toUpperCase()})`);
+                    break;
+                  }
+                  if (b === 10) {
+                    line++;
+                    col = 1;
+                  } else {
+                    col++;
+                  }
+                }
+              }
             }
           }
-          if ($nonAscii.Count -gt 0) {
-            Write-Error ("Non-ASCII characters found in: " + ($nonAscii -join ", "))
-            exit 1
+          walk(".");
+          if (violations.length > 0) {
+            console.error("Non-ASCII characters found:\n" + violations.join("\n"));
+            process.exit(1);
           }
-          Write-Host "OK: all *.rs, *.ts, *.tsx source files are pure ASCII"
+          console.log("OK: all source files are pure 7-bit ASCII");
+          EOF
 
       - name: TypeScript typecheck
         run: pnpm typecheck
 
       - name: Frontend tests
         run: pnpm test
+
+      - name: Frontend production build
+        run: pnpm build
 
       - name: Rust Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings

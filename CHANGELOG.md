@@ -4,6 +4,27 @@ All notable changes to **Unbind** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-11-29
+
+### Added
+- **Full macOS Parity (Apple Silicon & Intel, macOS 13+)**:
+  - **Native App Discovery (`discovery/macos.rs`, `discovery/icon.rs`)**: Parallel discovery of `/Applications`, `~/Applications`, and `/System/Applications` with `plist` `Info.plist` parsing, Mac App Store receipt detection (surfaced as an `App Store` filter pill inside `Installed Apps`), pure-Rust Mach-O architecture detection (`arm64` / `x64` / `Universal`) and fast embedded PNG `.icns` extraction with `sips` fallback, plus Homebrew Caskroom matching.
+  - **Bundle-ID Leftover Scanner & Safe Cleanup (`uninstaller/macos_leftover.rs`)**: Scans `~/Library/*`, `/Library/*`, and `/var/db/receipts` with SIP/TCC/`com.apple.*` safety guardrails, runs `brew uninstall --cask` when managed by Homebrew, backs up preference and launchd plists to `.plist.json` (with readable XML preview and 1-click restore in `BackupsView`), unloads `LaunchAgents`/`LaunchDaemons` via `launchctl bootout` prior to removal, and supports `.app`/`.dmg`/`.pkg` Force Removal.
+  - **macOS System Tools & Utilities**: Native `LaunchAgents` / `LaunchDaemons` Startup Manager (`startup_macos.rs` with `plutil -lint` and `launchctl` live state), on-demand **Homebrew Cask** update check and 1-click upgrade (`homebrew.rs`), `libproc` + `lsof` process/lock detector (`unlocker.rs`), macOS Snapshot Install Tracker (`tracker.rs`), and standalone `.app` folder library (`portable_apps.rs`).
+  - **macOS On-Demand Elevation & Verified Self-Updater**: `0600` Unix Domain Socket (`LOCAL_PEERPID` + 256-bit token handshake + parent-PID watchdog) spawned on demand via SecurityAgent only for `/Library/*` or root-owned targets; `ureq` HTTPS updater honoring `scutil --proxy` and env proxies with `SHA256SUMS.txt` + Mach-O/`Info.plist` verification and atomic `.app` bundle swap with rollback.
+  - **Native macOS Chrome & Brand Assets**: Added `src-tauri/tauri.macos.conf.json` (`Overlay` titlebar, hidden title, positioned traffic lights, `.app` bundling, ad-hoc signing), clean `pl-[78px]` macOS `TitleBar`, left-click Menu Bar popover with `tray-macos-template.png` (`44x44` template tinting) and `RunEvent::Reopen` Dock restore, plus reproducible `scripts/generate-macos-icons.mjs` generating `src-tauri/icons/icon.icns` and `tray-macos-template.png`.
+- **Cross-Platform Developer Cache Scanner (`crates/unbind-core/src/dev_cache/`, `src/components/DevCacheView.tsx`)**:
+  - Dedicated top-level **Dev Caches** sidebar item with live `.num-tabular` reclaimable-size badge (keeping a 6-item sidebar on macOS and 7-item sidebar on Windows).
+  - **Global Toolchain, IDE & AI Caches**: Zero-config env-aware scanning across Apple/Xcode (`DerivedData`, `Archives`, `DeviceSupport`, `CoreSimulator`, CocoaPods, SwiftPM), Package Managers (Homebrew, Cargo, npm, pnpm, Yarn, Bun, uv, pip, Poetry, Go, Gradle, Maven, NuGet), IDEs (JetBrains, Android Studio, VS Code/Cursor code caches, Playwright), and Containers/AI (HuggingFace Hub, Ollama, OrbStack, plus advisory `docker system prune -af` copy action for Docker VM disks) with expandable per-project and per-model breakdown.
+  - **Workspace Project Build Artifacts**: Parallel `kondo`-style scanner over user-configured repo roots across 9 ecosystems (Rust, Node/Web, Python, Swift, Gradle, Maven, Flutter/Dart, CMake, .NET) with true source-activity staleness filters (`> 30d`, `> 90d`), active-project protection (`< 7d`), symlink skipping, protected/credential denylist enforcement, and Trash or Direct Permanent Delete modes.
+- **Dual-Platform CI & Release Automation (`.github/workflows/{ci,release}.yml`)**:
+  - Upgraded CI to a dual-platform `windows-latest` + `macos-latest` matrix with cross-platform Node pure-ASCII verification, `pnpm typecheck/test/build`, `cargo clippy -D warnings`, and `cargo test`.
+  - Split Release workflow into a 3-job pipeline (`build-windows`, `build-macos` with `codesign --force --deep --sign -` + `--verify --deep --strict` + `COPYFILE_DISABLE=1` `.app.tar.gz` + `.dmg`, and `publish-release` generating a unified `SHA256SUMS.txt` and cross-platform GitHub Release).
+
+### Changed
+- Added YAML frontmatter (`preset: "custom"`, `pinned: true`) and v0.6.0 macOS/DevCache specifications to `DESIGN.md`; updated `AGENTS.md`, `README.md`, and `README.zh-CN.md` for Windows + macOS cross-platform support.
+- Updated base font stack in `src/index.css` to prepend `-apple-system, BlinkMacSystemFont, "SF Pro Text"` ahead of Windows Segoe UI for native macOS crispness with zero token drift.
+
 ## [0.5.1] - 2026-11-26
 
 ### Added
