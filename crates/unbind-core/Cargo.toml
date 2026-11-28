@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-png = "0.17"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -16,9 +15,10 @@ thiserror = "2"
 trash = "5"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2.5"
-winreg = "0.56"
 
 [target.'cfg(windows)'.dependencies]
+png = "0.17"
+winreg = "0.56"
 windows = { version = "0.58", features = [
     "Foundation",
     "Foundation_Collections",
@@ -46,6 +46,11 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+plist = "1"
+ureq = { version = "3", features = ["socks-proxy"] }
 
 [dev-dependencies]
 tempfile = "3"

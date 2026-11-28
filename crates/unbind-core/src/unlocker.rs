@@ -1,5 +1,9 @@
-use crate::models::{CoreError, CoreResult, LockingProcessInfo, RunningProcessInfo};
+use crate::models::{CoreResult, LockingProcessInfo, RunningProcessInfo};
+#[cfg(windows)]
+use crate::models::CoreError;
+#[cfg(any(windows, target_os = "macos"))]
 use crate::safety::{is_protected_path, normalize_fs_path};
+#[cfg(any(windows, target_os = "macos"))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -128,7 +132,68 @@ pub fn find_locking_processes(paths: &[PathBuf]) -> CoreResult<Vec<LockingProces
     }
 }
 
-#[cfg(not(windows))]
+/// Inspect which running macOS processes currently hold open file descriptors on the target
+/// paths using bounded `/usr/sbin/lsof -n -P -F pcn --`.
+#[cfg(target_os = "macos")]
+pub fn find_locking_processes(paths: &[PathBuf]) -> CoreResult<Vec<LockingProcessInfo>> {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if p.exists() {
+            targets.push(p.clone());
+            if targets.len() >= 64 {
+                break;
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let output = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-n", "-P", "-F", "pcn", "--"])
+        .args(&targets)
+        .output();
+
+    let Ok(out) = output else {
+        return Ok(Vec::new());
+    };
+
+    // lsof exits with status 1 when no process holds any of the listed files.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let self_pid = std::process::id();
+    let mut dedup: HashMap<u32, LockingProcessInfo> = HashMap::new();
+    let mut current_pid: Option<u32> = None;
+
+    for line in stdout.lines() {
+        if let Some(pid_str) = line.strip_prefix('p') {
+            current_pid = pid_str.trim().parse::<u32>().ok().filter(|&pid| pid > 1 && pid != self_pid);
+            if let Some(pid) = current_pid {
+                dedup.entry(pid).or_insert_with(|| LockingProcessInfo {
+                    pid,
+                    name: format!("PID {}", pid),
+                    service_short_name: String::new(),
+                    app_type: "Process".to_string(),
+                    restartable: true,
+                });
+            }
+        } else if let Some(cmd_str) = line.strip_prefix('c') {
+            if let Some(pid) = current_pid {
+                let clean = cmd_str.trim();
+                if !clean.is_empty() {
+                    if let Some(entry) = dedup.get_mut(&pid) {
+                        entry.name = clean.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let mut result: Vec<LockingProcessInfo> = dedup.into_values().collect();
+    result.sort_by_key(|p| p.pid);
+    Ok(result)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn find_locking_processes(_paths: &[PathBuf]) -> CoreResult<Vec<LockingProcessInfo>> {
     Ok(Vec::new())
 }
@@ -185,11 +250,133 @@ pub fn terminate_processes(pids: &[u32]) -> CoreResult<Vec<(u32, bool, Option<St
     Ok(outcomes)
 }
 
-#[cfg(not(windows))]
+/// Terminate macOS processes by PID: sends `SIGTERM`, waits up to 1.5s for graceful exit,
+/// then escalates to `SIGKILL`. Refuses PID <= 1 or self, and reports `EPERM` clearly so
+/// the host can retry via the elevated worker.
+#[cfg(target_os = "macos")]
+pub fn terminate_processes(pids: &[u32]) -> CoreResult<Vec<(u32, bool, Option<String>)>> {
+    use std::time::{Duration, Instant};
+
+    let self_pid = std::process::id();
+    let mut outcomes = Vec::with_capacity(pids.len());
+
+    for &pid in pids {
+        if pid <= 1 || pid == self_pid {
+            outcomes.push((
+                pid,
+                false,
+                Some("Refused to terminate protected/current process".to_string()),
+            ));
+            continue;
+        }
+
+        let c_pid = pid as libc::pid_t;
+        let rc = unsafe { libc::kill(c_pid, libc::SIGTERM) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ESRCH) => {
+                    outcomes.push((pid, true, None));
+                    continue;
+                }
+                Some(libc::EPERM) => {
+                    outcomes.push((
+                        pid,
+                        false,
+                        Some(format!(
+                            "Elevation required (EPERM) to terminate PID {}",
+                            pid
+                        )),
+                    ));
+                    continue;
+                }
+                _ => {
+                    outcomes.push((
+                        pid,
+                        false,
+                        Some(format!("SIGTERM failed for PID {}: {}", pid, err)),
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        // Wait up to 1.5s for graceful exit after SIGTERM.
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if !is_pid_alive_macos(c_pid) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        if exited {
+            outcomes.push((pid, true, None));
+            continue;
+        }
+
+        // Escalate to SIGKILL if process did not exit gracefully.
+        let kill_rc = unsafe { libc::kill(c_pid, libc::SIGKILL) };
+        if kill_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                outcomes.push((pid, true, None));
+            } else if err.raw_os_error() == Some(libc::EPERM) {
+                outcomes.push((
+                    pid,
+                    false,
+                    Some(format!("Elevation required (EPERM) to kill PID {}", pid)),
+                ));
+            } else {
+                outcomes.push((
+                    pid,
+                    false,
+                    Some(format!("SIGKILL failed for PID {}: {}", pid, err)),
+                ));
+            }
+            continue;
+        }
+
+        let kill_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < kill_deadline {
+            if !is_pid_alive_macos(c_pid) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        if exited {
+            outcomes.push((pid, true, None));
+        } else {
+            outcomes.push((
+                pid,
+                false,
+                Some(format!("Process PID {} did not exit after SIGKILL", pid)),
+            ));
+        }
+    }
+
+    Ok(outcomes)
+}
+
+#[cfg(target_os = "macos")]
+fn is_pid_alive_macos(pid: libc::pid_t) -> bool {
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn terminate_processes(_pids: &[u32]) -> CoreResult<Vec<(u32, bool, Option<String>)>> {
     Ok(Vec::new())
 }
 
+#[cfg(windows)]
 fn utf16_slice_to_string(slice: &[u16]) -> String {
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end]).trim().to_string()
@@ -330,7 +517,90 @@ pub fn find_running_processes_in_dir(install_dir: &Path) -> CoreResult<Vec<Runni
     }
 }
 
-#[cfg(not(windows))]
+/// Find running macOS processes whose executable path resides inside `install_dir` (e.g. a `.app`
+/// bundle) via `libproc` (`proc_listallpids` + `proc_pidpath`) with zero subprocess spawning.
+#[cfg(target_os = "macos")]
+pub fn find_running_processes_in_dir(install_dir: &Path) -> CoreResult<Vec<RunningProcessInfo>> {
+    extern "C" {
+        fn proc_listallpids(buffer: *mut libc::c_void, buffersize: libc::c_int) -> libc::c_int;
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+
+    if is_protected_path(install_dir) || !install_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let dir_norm = normalize_fs_path(install_dir).to_ascii_lowercase();
+    if dir_norm.len() < 4 {
+        return Ok(Vec::new());
+    }
+    let dir_prefix = format!("{}/", dir_norm);
+    let self_pid = std::process::id();
+
+    let count_hint = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if count_hint <= 0 {
+        return Ok(Vec::new());
+    }
+
+    let cap = (count_hint as usize) + 128;
+    let mut pids = vec![0i32; cap];
+    let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
+    let actual_count =
+        unsafe { proc_listallpids(pids.as_mut_ptr() as *mut libc::c_void, buf_bytes) };
+    if actual_count <= 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut path_buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
+    let mut matches = Vec::new();
+    let mut seen_pids = std::collections::HashSet::new();
+
+    for &pid_raw in pids.iter().take((actual_count as usize).min(pids.len())) {
+        if pid_raw <= 1 {
+            continue;
+        }
+        let pid = pid_raw as u32;
+        if pid == self_pid || !seen_pids.insert(pid) {
+            continue;
+        }
+
+        let len = unsafe {
+            proc_pidpath(
+                pid_raw,
+                path_buf.as_mut_ptr() as *mut libc::c_void,
+                path_buf.len() as u32,
+            )
+        };
+        if len <= 0 {
+            continue;
+        }
+        let exe_path = String::from_utf8_lossy(&path_buf[..len as usize]).to_string();
+        let exe_norm = normalize_fs_path(Path::new(&exe_path)).to_ascii_lowercase();
+        if exe_norm == dir_norm || exe_norm.starts_with(&dir_prefix) {
+            let name = Path::new(&exe_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("process")
+                .to_string();
+            matches.push(RunningProcessInfo {
+                pid,
+                name,
+                exe_path,
+            });
+        }
+    }
+
+    matches.sort_by_key(|p| p.pid);
+    Ok(matches)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn find_running_processes_in_dir(_install_dir: &Path) -> CoreResult<Vec<RunningProcessInfo>> {
     Ok(Vec::new())
 }
@@ -353,8 +623,28 @@ mod tests {
             .unwrap();
 
         // Current process holds the lock and is excluded from the returned list,
-        // so Restart Manager call must succeed without error.
+        // so lock check must succeed without error.
         let locks = find_locking_processes(&[file_path]).unwrap();
         assert!(locks.iter().all(|p| p.pid != std::process::id()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_terminate_refuses_protected_and_self() {
+        let self_pid = std::process::id();
+        let outcomes = terminate_processes(&[0, 1, self_pid]).unwrap();
+        assert_eq!(outcomes.len(), 3);
+        for (_, ok, err) in outcomes {
+            assert!(!ok);
+            assert!(err.unwrap_or_default().contains("Refused"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_find_running_processes_in_dir_runs_safely() {
+        let dir = tempdir().unwrap();
+        let procs = find_running_processes_in_dir(dir.path()).unwrap();
+        assert!(procs.is_empty());
     }
 }

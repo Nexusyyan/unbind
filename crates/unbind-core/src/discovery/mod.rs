@@ -1,5 +1,7 @@
 pub mod appx;
 pub mod icon;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod size;
 pub mod win32;
 
@@ -9,7 +11,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
-/// Discover both Win32/MSI and UWP/MSIX applications in parallel, enriched with Install Tracker metadata.
+/// Discover installed applications for the current OS, enriched with Install Tracker metadata.
 pub fn discover_all_apps(traces_dir: &Path) -> Vec<InstalledApp> {
     discover_all_apps_with_cache(traces_dir, None)
 }
@@ -19,8 +21,17 @@ pub fn discover_all_apps_with_cache(
     traces_dir: &Path,
     size_cache_path: Option<&Path>,
 ) -> Vec<InstalledApp> {
-    let (mut win32_apps, appx_apps) = rayon::join(win32::discover_win32_apps, appx::discover_appx_apps);
-    win32_apps.extend(appx_apps);
+    #[cfg(windows)]
+    let mut apps = {
+        let (mut win32_apps, appx_apps) =
+            rayon::join(win32::discover_win32_apps, appx::discover_appx_apps);
+        win32_apps.extend(appx_apps);
+        win32_apps
+    };
+    #[cfg(target_os = "macos")]
+    let mut apps = macos::discover_macos_apps();
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let mut apps: Vec<InstalledApp> = Vec::new();
 
     // Annotate apps that have matching saved Install Tracker traces.
     let traces = load_all_traces(traces_dir);
@@ -29,45 +40,69 @@ pub fn discover_all_apps_with_cache(
             .into_iter()
             .map(|t| (t.app_name.to_lowercase(), t.id))
             .collect();
-        for app in &mut win32_apps {
+        for app in &mut apps {
             let lower = app.name.to_lowercase();
             if let Some(tid) = trace_map.get(&lower) {
                 app.tracked_trace_id = Some(tid.clone());
-            } else if let Some((_, tid)) = trace_map
-                .iter()
-                .find(|(tname, _)| tname.len() >= 4 && (lower.contains(tname.as_str()) || tname.contains(lower.as_str())))
-            {
+            } else if let Some((_, tid)) = trace_map.iter().find(|(tname, _)| {
+                tname.len() >= 4 && (lower.contains(tname.as_str()) || tname.contains(lower.as_str()))
+            }) {
                 app.tracked_trace_id = Some(tid.clone());
             }
         }
     }
 
     if let Some(cache_path) = size_cache_path {
-        size::apply_cached_sizes(&mut win32_apps, cache_path);
+        size::apply_cached_sizes(&mut apps, cache_path);
     }
 
-    win32_apps.sort_by_key(|a| a.name.to_lowercase());
-    win32_apps
+    apps.sort_by_key(|a| a.name.to_lowercase());
+    apps
 }
 
-/// Open a folder or highlight a file in Windows Explorer.
+/// Open a folder or highlight a file / `.app` bundle in Explorer (Windows) or Finder (macOS).
 pub fn open_in_explorer(path: &str) -> CoreResult<()> {
     let p = Path::new(path);
     if !p.exists() {
         return Err(CoreError::NotFound(format!("Path does not exist: {}", path)));
     }
-    if p.is_file() {
-        Command::new("explorer.exe")
-            .args(["/select,", path])
-            .spawn()?;
-    } else {
-        Command::new("explorer.exe").arg(path).spawn()?;
+    #[cfg(windows)]
+    {
+        if p.is_file() {
+            Command::new("explorer.exe")
+                .args(["/select,", path])
+                .spawn()?;
+        } else {
+            Command::new("explorer.exe").arg(path).spawn()?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let is_bundle = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("app"))
+            .unwrap_or(false);
+        if p.is_file() || is_bundle {
+            Command::new("/usr/bin/open").args(["-R", path]).spawn()?;
+        } else {
+            Command::new("/usr/bin/open").arg(path).spawn()?;
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(path).spawn()?;
     }
     Ok(())
 }
 
 /// Open Windows Registry Editor directly at the given registry key using the `LastKey` trick.
+#[cfg(windows)]
 pub fn open_in_regedit(full_reg_path: &str) -> CoreResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use winreg::enums::*;
     use winreg::RegKey;
 
@@ -88,33 +123,32 @@ pub fn open_in_regedit(full_reg_path: &str) -> CoreResult<()> {
     }
 
     // Launch regedit (will prompt UAC if non-elevated; ShellExecute handles elevation smoothly).
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::core::{w, PCWSTR};
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let exe: Vec<u16> = std::ffi::OsStr::new("regedit.exe")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        let args: Vec<u16> = std::ffi::OsStr::new("-m")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(exe.as_ptr()),
-                PCWSTR(args.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
+    let exe: Vec<u16> = std::ffi::OsStr::new("regedit.exe")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let args: Vec<u16> = std::ffi::OsStr::new("-m")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(exe.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_in_regedit(_full_reg_path: &str) -> CoreResult<()> {
+    Err(CoreError::InvalidInput(
+        "Windows Registry Editor is not supported on this platform".to_string(),
+    ))
 }
 
 /// Open an external http(s) URL in the default system browser.
@@ -147,39 +181,43 @@ pub fn open_url(url: &str) -> CoreResult<()> {
             );
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open").arg(trimmed).spawn()?;
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(trimmed).spawn()?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use crate::models::AppKind;
 
     #[test]
     fn test_live_discovery_and_icon_extraction() {
         let tmp = tempfile::tempdir().unwrap();
         let apps = discover_all_apps(tmp.path());
-        assert!(!apps.is_empty(), "Expected at least one installed app on Windows");
+        assert!(!apps.is_empty(), "Expected at least one installed app on host");
 
-        let win32_count = apps.iter().filter(|a| a.kind != AppKind::StoreApp).count();
-        let appx_count = apps.iter().filter(|a| a.kind == AppKind::StoreApp).count();
-        println!(
-            "Discovered {} total apps ({} Win32/MSI, {} UWP/Store)",
-            apps.len(),
-            win32_count,
-            appx_count
-        );
-        assert!(win32_count > 0, "Expected Win32/MSI apps");
+        #[cfg(windows)]
+        {
+            let win32_count = apps.iter().filter(|a| a.kind != AppKind::StoreApp).count();
+            assert!(win32_count > 0, "Expected Win32/MSI apps");
+        }
 
         // Verify icon extraction works for at least one real app on the host.
         let cache = icon::IconCache::new();
         let extracted = apps
             .iter()
-            .take(30)
+            .take(40)
             .filter_map(|a| cache.get_or_extract(a))
             .filter(|uri| uri.starts_with("data:image/"))
             .count();
-        println!("Extracted {} real icons from first 30 apps", extracted);
         assert!(extracted > 0, "Expected at least one extracted app icon");
     }
 }

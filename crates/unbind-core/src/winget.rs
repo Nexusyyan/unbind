@@ -424,6 +424,8 @@ mod tests {
             tracked_trace_id: None,
             package_manager: PackageManagerKind::None,
             size_measured: false,
+            bundle_id: String::new(),
+            cask_token: String::new(),
         }
     }
 

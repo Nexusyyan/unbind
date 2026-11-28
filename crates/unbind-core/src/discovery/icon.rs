@@ -73,9 +73,22 @@ pub fn extract_icon_for_app(app: &InstalledApp) -> Option<String> {
         }
     }
 
-    // 3. Try finding a primary .exe inside InstallLocation.
+    // 3. Try finding a primary .exe (Windows) or .app bundle icon (macOS) inside InstallLocation.
     if !app.install_location.trim().is_empty() {
         let dir = Path::new(&app.install_location);
+        #[cfg(target_os = "macos")]
+        {
+            if dir
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("app"))
+                .unwrap_or(false)
+            {
+                if let Some(uri) = extract_from_path(dir, 0) {
+                    return Some(uri);
+                }
+            }
+        }
         if dir.is_dir() {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
@@ -114,7 +127,7 @@ fn extract_from_path(path: &Path, icon_index: i32) -> Option<String> {
         return None;
     }
 
-    // Fast path for raster image files (UWP / MSIX logos).
+    // Fast path for raster image files (UWP / MSIX / macOS PNG icons).
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let lower = ext.to_lowercase();
         if lower == "png" {
@@ -140,11 +153,210 @@ fn extract_from_path(path: &Path, icon_index: i32) -> Option<String> {
         extract_win32_hicon_as_png_data_uri(path, icon_index)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = icon_index;
+        extract_macos_icon_as_png_data_uri(path)
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = icon_index;
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+#[cfg(target_os = "macos")]
+fn extract_macos_icon_as_png_data_uri(path: &Path) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ext == "icns" && path.is_file() {
+        return extract_icns_file_as_png_data_uri(path);
+    }
+
+    if ext == "app" && path.is_dir() {
+        return extract_app_bundle_icon_as_png_data_uri(path);
+    }
+
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn extract_app_bundle_icon_as_png_data_uri(app_path: &Path) -> Option<String> {
+    let contents = app_path.join("Contents");
+    let resources = contents.join("Resources");
+    if !resources.is_dir() {
+        return None;
+    }
+
+    // 1. Consult Info.plist CFBundleIconFile / CFBundleIconName.
+    if let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(contents.join("Info.plist"))
+    {
+        for key in ["CFBundleIconFile", "CFBundleIconName"] {
+            if let Some(name) = dict.get(key).and_then(|v| v.as_string()) {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let candidates = [
+                    resources.join(trimmed),
+                    resources.join(format!("{}.icns", trimmed)),
+                    resources.join(format!("{}.png", trimmed)),
+                ];
+                for cand in candidates {
+                    if cand.is_file() {
+                        if let Some(uri) = extract_from_path(&cand, 0) {
+                            return Some(uri);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan Resources for .icns files (preferring AppIcon.icns).
+    let mut fallback_icns: Option<PathBuf> = None;
+    let mut fallback_png: Option<PathBuf> = None;
+    if let Ok(entries) = std::fs::read_dir(&resources) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if fname.ends_with(".icns") {
+                if fname == "appicon.icns" || fname == "icon.icns" {
+                    if let Some(uri) = extract_icns_file_as_png_data_uri(&p) {
+                        return Some(uri);
+                    }
+                }
+                if fallback_icns.is_none() {
+                    fallback_icns = Some(p);
+                }
+            } else if fname.ends_with(".png")
+                && (fname.contains("appicon") || fname.contains("icon"))
+                && fallback_png.is_none()
+            {
+                fallback_png = Some(p);
+            }
+        }
+    }
+
+    if let Some(icns) = fallback_icns {
+        if let Some(uri) = extract_icns_file_as_png_data_uri(&icns) {
+            return Some(uri);
+        }
+    }
+    if let Some(png_path) = fallback_png {
+        return extract_from_path(&png_path, 0);
+    }
+
+    None
+}
+
+/// Pure-Rust `.icns` PNG chunk extractor (<1ms, zero subprocesses) with `/usr/bin/sips` fallback
+/// for legacy non-PNG `.icns` containers.
+#[cfg(target_os = "macos")]
+pub fn extract_icns_file_as_png_data_uri(icns_path: &Path) -> Option<String> {
+    let bytes = std::fs::read(icns_path).ok()?;
+    if let Some(png_slice) = extract_best_png_from_icns(&bytes) {
+        return Some(format!(
+            "data:image/png;base64,{}",
+            BASE64.encode(png_slice)
+        ));
+    }
+
+    // Fallback: convert legacy ARGB/JP2/RLE `.icns` via macOS built-in `/usr/bin/sips`.
+    convert_icns_with_sips(icns_path)
+}
+
+#[cfg(target_os = "macos")]
+pub fn extract_best_png_from_icns(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 8 || &data[0..4] != b"icns" {
+        return None;
+    }
+    let declared_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let limit = declared_len.min(data.len());
+    let mut offset = 8usize;
+
+    let mut best: Option<(u8, &[u8])> = None;
+
+    while offset + 8 <= limit {
+        let tag = &data[offset..offset + 4];
+        let chunk_len = u32::from_be_bytes([
+            data[offset + 4],
+            data[offset + 5],
+            data[offset + 6],
+            data[offset + 7],
+        ]) as usize;
+        if chunk_len < 8 || offset.saturating_add(chunk_len) > limit {
+            break;
+        }
+        let payload = &data[offset + 8..offset + chunk_len];
+        offset += chunk_len;
+
+        if payload.len() >= PNG_MAGIC.len()
+            && payload.len() <= 1024 * 1024
+            && payload[0..8] == PNG_MAGIC
+        {
+            // Prefer crisp 128px / 64@2x / 32@2x / 256px chunks before huge 512/1024px chunks.
+            let rank: u8 = match tag {
+                b"ic07" => 1, // 128x128
+                b"ic12" => 2, // 64x64@2x (128px)
+                b"ic11" => 3, // 32x32@2x (64px)
+                b"ic08" => 4, // 256x256
+                b"ic13" => 5, // 128x128@2x (256px)
+                b"ic09" => 6, // 512x512
+                b"ic14" => 7, // 256x256@2x (512px)
+                b"icp6" | b"icp5" | b"icp4" => 8,
+                b"ic10" => 9, // 1024x1024
+                _ => 10,
+            };
+            if best.map(|(r, _)| rank < r).unwrap_or(true) {
+                best = Some((rank, payload));
+            }
+        }
+    }
+
+    best.map(|(_, slice)| slice)
+}
+
+#[cfg(target_os = "macos")]
+fn convert_icns_with_sips(icns_path: &Path) -> Option<String> {
+    let tmp_png = std::env::temp_dir().join(format!(
+        "unbind-icon-{}.png",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let out = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "png", "-Z", "128"])
+        .arg(icns_path)
+        .arg("--out")
+        .arg(&tmp_png)
+        .output()
+        .ok()?;
+
+    let result = if out.status.success() {
+        std::fs::read(&tmp_png)
+            .ok()
+            .filter(|b| !b.is_empty() && b.len() <= 512 * 1024)
+            .map(|b| format!("data:image/png;base64,{}", BASE64.encode(b)))
+    } else {
+        None
+    };
+
+    let _ = std::fs::remove_file(&tmp_png);
+    result
 }
 
 #[cfg(windows)]
@@ -333,5 +545,39 @@ mod tests {
         let (p2, idx2) = parse_icon_spec("C:\\App\\icon.ico");
         assert_eq!(p2, PathBuf::from("C:\\App\\icon.ico"));
         assert_eq!(idx2, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_extract_best_png_from_icns_prefers_ic07_over_ic09() {
+        let mut png_big = PNG_MAGIC.to_vec();
+        png_big.extend_from_slice(b"BIG512");
+        let mut png_128 = PNG_MAGIC.to_vec();
+        png_128.extend_from_slice(b"MED128");
+
+        let mut icns = Vec::new();
+        icns.extend_from_slice(b"icns");
+        icns.extend_from_slice(&0u32.to_be_bytes()); // patched below
+
+        // Add ic09 (512px) first, then ic07 (128px)
+        icns.extend_from_slice(b"ic09");
+        icns.extend_from_slice(&((8 + png_big.len()) as u32).to_be_bytes());
+        icns.extend_from_slice(&png_big);
+
+        icns.extend_from_slice(b"ic07");
+        icns.extend_from_slice(&((8 + png_128.len()) as u32).to_be_bytes());
+        icns.extend_from_slice(&png_128);
+
+        let total_len = icns.len() as u32;
+        icns[4..8].copy_from_slice(&total_len.to_be_bytes());
+
+        let picked = extract_best_png_from_icns(&icns).unwrap();
+        assert_eq!(picked, png_128.as_slice());
+
+        let dir = tempfile::tempdir().unwrap();
+        let icns_file = dir.path().join("AppIcon.icns");
+        std::fs::write(&icns_file, &icns).unwrap();
+        let uri = extract_icns_file_as_png_data_uri(&icns_file).unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"));
     }
 }

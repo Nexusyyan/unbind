@@ -1,23 +1,43 @@
+#[cfg(target_os = "macos")]
+#[path = "startup_macos.rs"]
+pub mod macos;
+
+use crate::models::{CoreResult, StartupItem};
+#[cfg(windows)]
 use crate::discovery::win32::extract_executable_from_command;
-use crate::models::{CoreError, CoreResult, StartupItem, StartupSource};
+#[cfg(windows)]
+use crate::models::{CoreError, StartupSource};
+#[cfg(windows)]
 use crate::unlocker::resolve_shortcut_target;
+#[cfg(windows)]
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::fs;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use winreg::enums::*;
+#[cfg(windows)]
 use winreg::{RegKey, RegValue};
 
+#[cfg(windows)]
 const RUN_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+#[cfg(windows)]
 const RUN_ONCE_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
+#[cfg(windows)]
 const RUN_WOW64_PATH: &str = "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run";
+#[cfg(windows)]
 const APPROVED_RUN: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+#[cfg(windows)]
 const APPROVED_RUN32: &str =
     "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32";
+#[cfg(windows)]
 const APPROVED_FOLDER: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder";
 
-/// Discover startup entries across Registry Run/RunOnce, Startup Folders, and user Scheduled Tasks.
+/// Discover startup entries for the current OS (Windows Registry/Folders/Tasks or macOS launchd).
+#[cfg(windows)]
 pub fn list_startup_items() -> Vec<StartupItem> {
     let mut items = Vec::new();
 
@@ -94,6 +114,17 @@ pub fn list_startup_items() -> Vec<StartupItem> {
     items
 }
 
+#[cfg(target_os = "macos")]
+pub fn list_startup_items() -> Vec<StartupItem> {
+    macos::list_macos_startup_items()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn list_startup_items() -> Vec<StartupItem> {
+    Vec::new()
+}
+
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn scan_reg_run(
     hkey: winreg::HKEY,
@@ -153,6 +184,7 @@ fn scan_reg_run(
     }
 }
 
+#[cfg(windows)]
 fn scan_startup_folder(
     folder: &Path,
     approved_hive: winreg::HKEY,
@@ -208,6 +240,7 @@ fn scan_startup_folder(
 }
 
 /// Read Windows `StartupApproved` binary map (first byte even = enabled, odd = disabled).
+#[cfg(windows)]
 fn read_startup_approved_map(hkey: winreg::HKEY, subkey: &str) -> HashMap<String, bool> {
     let mut map = HashMap::new();
     let root = RegKey::predef(hkey);
@@ -224,6 +257,7 @@ fn read_startup_approved_map(hkey: winreg::HKEY, subkey: &str) -> HashMap<String
     map
 }
 
+#[cfg(windows)]
 fn write_startup_approved(hkey: winreg::HKEY, subkey: &str, name: &str, enabled: bool) -> CoreResult<()> {
     let root = RegKey::predef(hkey);
     let (key, _) = root.create_subkey(subkey).map_err(|e| {
@@ -259,7 +293,8 @@ fn write_startup_approved(hkey: winreg::HKEY, subkey: &str, name: &str, enabled:
     Ok(())
 }
 
-/// Enable or disable a startup item non-destructively (synced with Windows Task Manager).
+/// Enable or disable a startup item non-destructively (Windows Task Manager StartupApproved or macOS launchctl).
+#[cfg(windows)]
 pub fn set_startup_enabled(item: &StartupItem, enabled: bool) -> CoreResult<()> {
     match item.source {
         StartupSource::RegistryCurrentUserRun | StartupSource::RegistryCurrentUserRunOnce => {
@@ -307,10 +342,26 @@ pub fn set_startup_enabled(item: &StartupItem, enabled: bool) -> CoreResult<()> 
                 }
             }
         }
+        StartupSource::MacLaunchAgentUser
+        | StartupSource::MacLaunchAgentGlobal
+        | StartupSource::MacLaunchDaemon => Err(CoreError::InvalidInput(
+            "macOS launchd startup entries are not supported on Windows".to_string(),
+        )),
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn set_startup_enabled(item: &StartupItem, enabled: bool) -> CoreResult<()> {
+    macos::set_macos_startup_enabled(item, enabled)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn set_startup_enabled(_item: &StartupItem, _enabled: bool) -> CoreResult<()> {
+    Ok(())
+}
+
 /// Permanently delete a startup item.
+#[cfg(windows)]
 pub fn delete_startup_item(item: &StartupItem) -> CoreResult<()> {
     match item.source {
         StartupSource::RegistryCurrentUserRun
@@ -345,7 +396,22 @@ pub fn delete_startup_item(item: &StartupItem) -> CoreResult<()> {
                 }
             }
         }
+        StartupSource::MacLaunchAgentUser
+        | StartupSource::MacLaunchAgentGlobal
+        | StartupSource::MacLaunchDaemon => Err(CoreError::InvalidInput(
+            "macOS launchd startup entries are not supported on Windows".to_string(),
+        )),
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn delete_startup_item(item: &StartupItem) -> CoreResult<()> {
+    macos::delete_macos_startup_item(item)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn delete_startup_item(_item: &StartupItem) -> CoreResult<()> {
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -359,6 +425,7 @@ pub struct ScheduledTaskInfo {
 
 /// Enumerate third-party Windows Scheduled Tasks (skipping built-in Microsoft OS folders)
 /// up to depth 3 directly from the Windows TaskCache registry tree + System32\Tasks XML.
+#[cfg(windows)]
 pub fn enumerate_third_party_scheduled_tasks() -> Vec<ScheduledTaskInfo> {
     let mut results = Vec::new();
     let root = RegKey::predef(HKEY_LOCAL_MACHINE);
@@ -370,6 +437,12 @@ pub fn enumerate_third_party_scheduled_tasks() -> Vec<ScheduledTaskInfo> {
     results
 }
 
+#[cfg(not(windows))]
+pub fn enumerate_third_party_scheduled_tasks() -> Vec<ScheduledTaskInfo> {
+    Vec::new()
+}
+
+#[cfg(windows)]
 fn walk_task_tree(key: &RegKey, rel_prefix: &str, depth: usize, out: &mut Vec<ScheduledTaskInfo>) {
     if depth > 2 {
         return;
@@ -413,6 +486,7 @@ fn walk_task_tree(key: &RegKey, rel_prefix: &str, depth: usize, out: &mut Vec<Sc
 
 /// Read third-party scheduled tasks directly from the Windows Tasks registry tree (much faster and
 /// locale-independent compared to parsing `schtasks /V` text!).
+#[cfg(windows)]
 fn scan_scheduled_tasks() -> Vec<StartupItem> {
     enumerate_third_party_scheduled_tasks()
         .into_iter()
@@ -438,6 +512,7 @@ fn scan_scheduled_tasks() -> Vec<StartupItem> {
         .collect()
 }
 
+#[cfg(windows)]
 fn inspect_task_xml(task_name: &str) -> (String, bool) {
     let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     let xml_path = PathBuf::from(windir)
@@ -472,6 +547,7 @@ fn inspect_task_xml(task_name: &str) -> (String, bool) {
     (full_cmd, enabled)
 }
 
+#[cfg(any(windows, test))]
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);

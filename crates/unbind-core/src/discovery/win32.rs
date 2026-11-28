@@ -1,13 +1,22 @@
-use crate::models::{AppKind, Arch, InstallScope, InstalledApp, PackageManagerKind};
+use crate::models::{AppKind, PackageManagerKind};
 use crate::safety::is_protected_path;
-use rayon::prelude::*;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+use crate::models::{Arch, InstallScope, InstalledApp};
+#[cfg(windows)]
+use rayon::prelude::*;
+#[cfg(windows)]
+use std::collections::HashSet;
+#[cfg(windows)]
 use winreg::enums::*;
+#[cfg(windows)]
 use winreg::RegKey;
 
+#[cfg(windows)]
 const UNINSTALL_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
 
+#[cfg(windows)]
 struct ScanTarget {
     hive_name: &'static str,
     view_name: &'static str,
@@ -18,6 +27,7 @@ struct ScanTarget {
 }
 
 /// Discover all Win32 and MSI applications from the 4 standard Windows Uninstall registry views.
+#[cfg(windows)]
 pub fn discover_win32_apps() -> Vec<InstalledApp> {
     let targets = [
         ScanTarget {
@@ -76,6 +86,12 @@ pub fn discover_win32_apps() -> Vec<InstalledApp> {
     deduped
 }
 
+#[cfg(not(windows))]
+pub fn discover_win32_apps() -> Vec<crate::models::InstalledApp> {
+    Vec::new()
+}
+
+#[cfg(windows)]
 fn scan_single_view(target: &ScanTarget) -> Vec<InstalledApp> {
     let root = RegKey::predef(if target.is_hklm {
         HKEY_LOCAL_MACHINE
@@ -203,18 +219,22 @@ fn scan_single_view(target: &ScanTarget) -> Vec<InstalledApp> {
             tracked_trace_id: None,
             package_manager,
             size_measured: false,
+            bundle_id: String::new(),
+            cask_token: String::new(),
         });
     }
 
     results
 }
 
+#[cfg(windows)]
 fn read_reg_string(key: &RegKey, name: &str) -> String {
     key.get_value::<String, _>(name)
         .map(|s| s.trim().trim_end_matches('\0').to_string())
         .unwrap_or_default()
 }
 
+#[cfg(windows)]
 fn read_reg_u32(key: &RegKey, name: &str) -> Option<u32> {
     key.get_value::<u32, _>(name).ok()
 }
@@ -282,6 +302,7 @@ pub fn extract_executable_from_command(cmd: &str) -> Option<PathBuf> {
     Some(PathBuf::from(expanded))
 }
 
+#[cfg(windows)]
 fn infer_install_location(display_icon: &str, uninstall_string: &str) -> String {
     // Prefer DisplayIcon parent dir if it points to a dedicated app folder.
     let icon_path = display_icon
@@ -356,9 +377,10 @@ pub fn synthesize_quiet_uninstall(
     }
 
     if let Some(exe_path) = extract_executable_from_command(trimmed) {
-        let filename = exe_path
-            .file_name()
-            .and_then(|f| f.to_str())
+        let raw_str = exe_path.to_string_lossy();
+        let filename = raw_str
+            .rsplit(['\\', '/'])
+            .next()
             .unwrap_or("")
             .to_lowercase();
 
@@ -441,6 +463,7 @@ pub fn normalize_estimated_size_kb(raw_kb: u64, install_location: &str) -> u64 {
     }
 }
 
+#[cfg(windows)]
 fn check_entry_validity(uninstall_string: &str, install_location: &str, kind: AppKind) -> bool {
     if kind == AppKind::Msi {
         return true;

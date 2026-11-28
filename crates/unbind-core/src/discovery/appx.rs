@@ -1,6 +1,7 @@
-use crate::models::{
-    AppKind, Arch, CoreError, CoreResult, InstallScope, InstalledApp, PackageManagerKind,
-};
+use crate::models::{CoreResult, InstalledApp};
+#[cfg(windows)]
+use crate::models::{AppKind, Arch, CoreError, InstallScope, PackageManagerKind};
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 
 /// Discover installed UWP / MSIX Microsoft Store apps for the current user via WinRT PackageManager.
@@ -136,6 +137,8 @@ pub fn discover_appx_apps() -> Vec<InstalledApp> {
             tracked_trace_id: None,
             package_manager: PackageManagerKind::None,
             size_measured: false,
+            bundle_id: String::new(),
+            cask_token: String::new(),
         });
     }
 
@@ -185,6 +188,7 @@ pub fn remove_appx_package(_package_full_name: &str) -> CoreResult<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn prettify_package_name(raw: &str) -> String {
     let cleaned = raw
         .strip_prefix("Microsoft.")
@@ -193,6 +197,7 @@ fn prettify_package_name(raw: &str) -> String {
     cleaned.replace('.', " ")
 }
 
+#[cfg(windows)]
 fn extract_cn(publisher_dn: &str) -> String {
     for part in publisher_dn.split(',') {
         let t = part.trim();
@@ -203,6 +208,7 @@ fn extract_cn(publisher_dn: &str) -> String {
     publisher_dn.to_string()
 }
 
+#[cfg(windows)]
 fn resolve_appx_logo(install_dir: &str, uri_path: &str) -> Option<String> {
     let decoded = uri_path.replace("%20", " ").replace('/', "\\");
     let direct = PathBuf::from(&decoded);

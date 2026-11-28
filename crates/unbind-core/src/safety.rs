@@ -1,13 +1,17 @@
 use crate::models::{BackupEntry, CoreError, CoreResult, LeftoverItem, LeftoverKind};
 use chrono::{DateTime, Local, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use winreg::enums::*;
+#[cfg(windows)]
 use winreg::{RegKey, RegValue};
 
 /// Normalize a Windows filesystem path to lowercase trimmed backslashes without trailing slash
 /// (except drive root like `c:\`).
+#[cfg(windows)]
 pub fn normalize_fs_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('/', "\\");
     let trimmed = raw.trim();
@@ -22,7 +26,54 @@ pub fn normalize_fs_path(path: &Path) -> String {
     }
 }
 
+/// Normalize a Unix/macOS filesystem path preserving `/` separators and case,
+/// expanding leading `~` when `$HOME` is set, collapsing redundant slashes,
+/// and removing trailing `/` except for root `/`.
+#[cfg(not(windows))]
+pub fn normalize_fs_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let expanded = if trimmed == "~" {
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| trimmed.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        match std::env::var("HOME").ok().filter(|h| !h.trim().is_empty()) {
+            Some(home) => format!("{}/{}", home.trim_end_matches('/'), rest),
+            None => trimmed.to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut collapsed = String::with_capacity(expanded.len());
+    let mut prev_slash = false;
+    for ch in expanded.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+
+    if collapsed.len() > 1 && collapsed.ends_with('/') {
+        collapsed.trim_end_matches('/').to_string()
+    } else {
+        collapsed
+    }
+}
+
 /// Returns true if deleting this filesystem path would risk breaking Windows or shared system state.
+#[cfg(windows)]
 pub fn is_protected_path(path: &Path) -> bool {
     let norm = normalize_fs_path(path);
     if norm.is_empty() {
@@ -154,6 +205,249 @@ pub fn is_protected_path(path: &Path) -> bool {
     false
 }
 
+/// Returns true if deleting this filesystem path would risk breaking macOS SIP/TCC/OS state,
+/// shared container directories, user data roots, or Unbind itself.
+#[cfg(target_os = "macos")]
+pub fn is_protected_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    // Reject any path traversal component before normalization.
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || trimmed == ".."
+        || trimmed.contains("/../")
+        || trimmed.ends_with("/..")
+        || trimmed.starts_with("../")
+    {
+        return true;
+    }
+
+    let norm = normalize_fs_path(path);
+    if norm.is_empty() || !norm.starts_with('/') || norm == "/" {
+        return true;
+    }
+
+    // macOS APFS is case-insensitive by default; perform protection matching case-insensitively.
+    let lower = norm.to_ascii_lowercase();
+
+    // Never allow deleting Unbind's own identifier or running .app bundle.
+    if lower.contains("com.unbind.desktop") {
+        return true;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if let Some(name) = anc.file_name().and_then(|n| n.to_str()) {
+                if name.to_ascii_lowercase().ends_with(".app") {
+                    let app_lower = normalize_fs_path(anc).to_ascii_lowercase();
+                    if !app_lower.is_empty()
+                        && (lower == app_lower || lower.starts_with(&format!("{}/", app_lower)))
+                    {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Protected OS directory subtrees (exact or any descendant).
+    // Allow explicit non-Apple third-party installer receipts at
+    // `/var/db/receipts/<bundle>.{bom,plist}` and `/private/var/db/receipts/<bundle>.{bom,plist}`,
+    // while keeping `/var/db`, `/private/var/db`, `/var/db/receipts`, and `com.apple.*` blocked.
+    let is_third_party_pkg_receipt = ["/var/db/receipts/", "/private/var/db/receipts/"]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(prefix))
+        .is_some_and(|leaf| {
+            !leaf.is_empty()
+                && !leaf.contains('/')
+                && !leaf.starts_with("com.apple.")
+                && (leaf.ends_with(".bom") || leaf.ends_with(".plist"))
+        });
+
+    let protected_prefixes = [
+        "/system",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/private/var/db",
+        "/var/db",
+        "/private/etc",
+        "/etc",
+        "/dev",
+        "/cores",
+        "/library/apple",
+    ];
+    for prefix in &protected_prefixes {
+        if (*prefix == "/private/var/db" || *prefix == "/var/db") && is_third_party_pkg_receipt {
+            continue;
+        }
+        if lower == *prefix || lower.starts_with(&format!("{}/", prefix)) {
+            return true;
+        }
+    }
+
+    // Exact container roots that must never be deleted themselves.
+    let exact_protected = [
+        "/applications",
+        "/applications/utilities",
+        "/users",
+        "/users/shared",
+        "/library",
+        "/volumes",
+        "/private",
+        "/private/var",
+        "/private/tmp",
+        "/var",
+        "/tmp",
+        "/opt",
+        "/opt/homebrew",
+    ];
+    if exact_protected.contains(&lower.as_str()) {
+        return true;
+    }
+
+    // Protect mounted volume roots directly under /Volumes/<VolumeName>.
+    if let Some(rest) = lower.strip_prefix("/volumes/") {
+        if !rest.contains('/') {
+            return true;
+        }
+    }
+
+    // Protect every /Users/<username> home directory root itself.
+    if let Some(rest) = lower.strip_prefix("/users/") {
+        if !rest.contains('/') {
+            return true;
+        }
+    }
+
+    // Protect all top-level /Library/* containers (Application Support, Caches, Preferences,
+    // LaunchAgents, LaunchDaemons, PrivilegedHelperTools, Frameworks, Extensions, etc.).
+    if let Some(rest) = lower.strip_prefix("/library/") {
+        if !rest.contains('/') {
+            return true;
+        }
+    }
+
+    let home_lower = std::env::var("HOME")
+        .ok()
+        .map(|h| normalize_fs_path(Path::new(&h)).to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && h != "/");
+
+    if let Some(ref home) = home_lower {
+        if lower == *home {
+            return true;
+        }
+
+        // Protect $HOME/Library and every direct top-level $HOME/Library/* container.
+        let home_lib = format!("{}/library", home);
+        if lower == home_lib {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix(&format!("{}/", home_lib)) {
+            if !rest.contains('/') {
+                return true;
+            }
+        }
+
+        // Exact user home containers that must never be deleted themselves.
+        for sub in [
+            "applications",
+            "desktop",
+            "documents",
+            "downloads",
+            "pictures",
+            "music",
+            "movies",
+            "public",
+            ".config",
+            ".cache",
+            ".cargo",
+            ".cargo/registry",
+            ".cargo/git",
+            ".npm",
+            ".gradle",
+            ".m2",
+            ".ollama",
+            ".bun",
+            ".nuget",
+            "library/preferences/byhost",
+            "library/developer/xcode",
+            "library/developer/coresimulator",
+        ] {
+            if lower == format!("{}/{}", home, sub) {
+                return true;
+            }
+        }
+
+        // Sensitive user subtrees protected recursively (exact or any child).
+        for sub in [
+            ".ssh",
+            ".gnupg",
+            "library/keychains",
+            "library/mail",
+            "library/messages",
+            "library/safari",
+            "library/calendars",
+            "library/contacts",
+            "library/application support/apple",
+            "library/application support/unbind",
+        ] {
+            let prefix = format!("{}/{}", home, sub);
+            if lower == prefix || lower.starts_with(&format!("{}/", prefix)) {
+                return true;
+            }
+        }
+    }
+
+    // Protect Apple first-party com.apple.* entries, with an explicit exception for
+    // Xcode's rebuildable developer cache at ~/Library/Caches/com.apple.dt.Xcode.
+    let has_apple_bundle_segment = lower
+        .split('/')
+        .any(|seg| seg.starts_with("com.apple."));
+    if has_apple_bundle_segment {
+        let is_xcode_dev_cache = home_lower.as_ref().is_some_and(|home| {
+            let xcode_cache = format!("{}/library/caches/com.apple.dt.xcode", home);
+            lower == xcode_cache || lower.starts_with(&format!("{}/", xcode_cache))
+        });
+        if !is_xcode_dev_cache {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn is_protected_path(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return true;
+    }
+    let norm = normalize_fs_path(path);
+    if norm.is_empty() || !norm.starts_with('/') || norm == "/" {
+        return true;
+    }
+    for prefix in ["/usr", "/bin", "/sbin", "/etc", "/dev", "/proc", "/sys", "/boot", "/lib"] {
+        if norm == prefix || norm.starts_with(&format!("{}/", prefix)) {
+            return true;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = normalize_fs_path(Path::new(&home));
+        if norm == h {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse a full registry path like `HKLM\SOFTWARE\Vendor\App` into `(hive_abbrev, subkey)`.
 pub fn split_registry_path(full_path: &str) -> Option<(String, String)> {
     let trimmed = full_path.trim().trim_matches('\\');
@@ -181,6 +475,7 @@ pub fn hive_to_long_name(hive: &str) -> &'static str {
     }
 }
 
+#[cfg(windows)]
 pub fn open_predef_hive(hive: &str) -> CoreResult<RegKey> {
     match hive.to_uppercase().as_str() {
         "HKLM" | "HKEY_LOCAL_MACHINE" => Ok(RegKey::predef(HKEY_LOCAL_MACHINE)),
@@ -422,8 +717,200 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
+/// Structured macOS `.plist.json` backup entry capturing raw bytes (lossless for binary plists)
+/// along with a human-readable XML preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlistBackupRecord {
+    pub original_path: String,
+    pub kind: String,
+    pub content_base64: String,
+    #[serde(default)]
+    pub xml_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlistBackupBundle {
+    pub format_version: u32,
+    pub app_name: String,
+    pub created_at: String,
+    pub entries: Vec<PlistBackupRecord>,
+}
+
+#[cfg(target_os = "macos")]
+const MAX_PLIST_BACKUP_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+fn is_reg_backup_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("reg"))
+        == Some(true)
+}
+
+fn is_plist_backup_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase().ends_with(".plist.json"))
+        == Some(true)
+}
+
+fn is_supported_backup_file(path: &Path) -> bool {
+    is_reg_backup_file(path) || is_plist_backup_file(path)
+}
+
+/// Export macOS `.plist` leftover items (Preferences, LaunchAgents, LaunchDaemons)
+/// into a structured `.plist.json` backup bundle before deletion.
+#[cfg(target_os = "macos")]
+pub fn export_plist_backup(
+    items: &[LeftoverItem],
+    app_name: &str,
+    backup_dir: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    let mut targets: Vec<(PathBuf, &str)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for item in items {
+        let kind_label = match item.kind {
+            LeftoverKind::PreferencePlist => Some("preferencePlist"),
+            LeftoverKind::LaunchAgent => Some("launchAgent"),
+            LeftoverKind::LaunchDaemon => Some("launchDaemon"),
+            LeftoverKind::File
+                if item.path.to_ascii_lowercase().ends_with(".plist") =>
+            {
+                Some("plistFile")
+            }
+            _ => None,
+        };
+        let Some(kind_str) = kind_label else {
+            continue;
+        };
+        let p = PathBuf::from(&item.path);
+        let key = normalize_fs_path(&p).to_ascii_lowercase();
+        if seen.insert(key) {
+            targets.push((p, kind_str));
+        }
+    }
+
+    export_plist_pairs_backup(&targets, app_name, backup_dir)
+}
+
+/// Export an arbitrary list of `.plist` file paths (e.g. a LaunchAgent/LaunchDaemon plist
+/// being removed from Startup Manager) into a `.plist.json` backup file.
+#[cfg(target_os = "macos")]
+pub fn export_plist_files_backup(
+    paths: &[PathBuf],
+    app_name: &str,
+    backup_dir: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    let pairs: Vec<(PathBuf, &str)> = paths
+        .iter()
+        .map(|p| {
+            let lower = p.to_string_lossy().to_ascii_lowercase();
+            let kind = if lower.contains("/launchdaemons/") {
+                "launchDaemon"
+            } else if lower.contains("/launchagents/") {
+                "launchAgent"
+            } else {
+                "preferencePlist"
+            };
+            (p.clone(), kind)
+        })
+        .collect();
+    export_plist_pairs_backup(&pairs, app_name, backup_dir)
+}
+
+#[cfg(target_os = "macos")]
+fn export_plist_pairs_backup(
+    targets: &[(PathBuf, &str)],
+    app_name: &str,
+    backup_dir: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    use base64::Engine as _;
+
+    if targets.is_empty() {
+        return Ok(None);
+    }
+
+    let mut records = Vec::new();
+    for (path, kind) in targets {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read(path) else {
+            continue;
+        };
+        if raw.len() > MAX_PLIST_BACKUP_FILE_BYTES {
+            continue;
+        }
+
+        let content_base64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let xml_preview = render_plist_xml_preview(&raw);
+        records.push(PlistBackupRecord {
+            original_path: normalize_fs_path(path),
+            kind: (*kind).to_string(),
+            content_base64,
+            xml_preview,
+        });
+    }
+
+    if records.is_empty() {
+        return Ok(None);
+    }
+
+    fs::create_dir_all(backup_dir)?;
+    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let safe_name = sanitize_filename(app_name);
+    let filename = format!("{}_{}.plist.json", stamp, safe_name);
+    let out_path = backup_dir.join(filename);
+
+    let bundle = PlistBackupBundle {
+        format_version: 1,
+        app_name: app_name.to_string(),
+        created_at: Utc::now().to_rfc3339(),
+        entries: records,
+    };
+    let json = serde_json::to_string_pretty(&bundle)?;
+    fs::write(&out_path, json)?;
+    Ok(Some(out_path))
+}
+
+#[cfg(target_os = "macos")]
+fn render_plist_xml_preview(raw: &[u8]) -> String {
+    let cursor = std::io::Cursor::new(raw);
+    if let Ok(value) = plist::Value::from_reader(cursor) {
+        let mut buf = Vec::new();
+        if value.to_writer_xml(&mut buf).is_ok() {
+            return String::from_utf8_lossy(&buf).to_string();
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(raw) {
+        return text.to_string();
+    }
+    format!("<binary data: {} bytes>", raw.len())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn export_plist_backup(
+    _items: &[LeftoverItem],
+    _app_name: &str,
+    _backup_dir: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    Ok(None)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn export_plist_files_backup(
+    _paths: &[PathBuf],
+    _app_name: &str,
+    _backup_dir: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    Ok(None)
+}
+
 /// Export all targeted registry keys and values to a standard Windows Registry Editor v5.00
 /// UTF-16LE (with BOM) `.reg` file before deletion so the user can restore with a double-click.
+#[cfg(windows)]
 pub fn export_registry_backup(
     items: &[LeftoverItem],
     app_name: &str,
@@ -510,6 +997,25 @@ pub fn export_registry_backup(
     Ok(Some(out_path))
 }
 
+#[cfg(target_os = "macos")]
+pub fn export_registry_backup(
+    items: &[LeftoverItem],
+    app_name: &str,
+    backup_dir: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    export_plist_backup(items, app_name, backup_dir)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn export_registry_backup(
+    _items: &[LeftoverItem],
+    _app_name: &str,
+    _backup_dir: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    Ok(None)
+}
+
+#[cfg(windows)]
 fn export_key_recursive(
     key: &RegKey,
     hive_long: &str,
@@ -541,10 +1047,12 @@ fn export_key_recursive(
     }
 }
 
+#[cfg(windows)]
 fn escape_reg_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[cfg(windows)]
 fn format_hex_bytes(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -553,6 +1061,7 @@ fn format_hex_bytes(bytes: &[u8]) -> String {
         .join(",")
 }
 
+#[cfg(windows)]
 fn format_reg_value_line(name: &str, val: &RegValue) -> String {
     let key_part = if name.is_empty() {
         "@".to_string()
@@ -577,6 +1086,7 @@ fn format_reg_value_line(name: &str, val: &RegValue) -> String {
     }
 }
 
+#[cfg(windows)]
 fn decode_utf16_reg(bytes: &[u8]) -> String {
     let u16s: Vec<u16> = bytes
         .as_chunks::<2>()
@@ -592,6 +1102,7 @@ fn decode_utf16_reg(bytes: &[u8]) -> String {
 }
 
 /// Delete a registry key (recursively) or value after enforcing safety guardrails.
+#[cfg(windows)]
 pub fn delete_registry_item(full_path: &str, value_name: Option<&str>) -> CoreResult<()> {
     let (hive, subkey) = split_registry_path(full_path)
         .ok_or_else(|| CoreError::InvalidInput(format!("Invalid registry path: {}", full_path)))?;
@@ -640,12 +1151,20 @@ pub fn delete_registry_item(full_path: &str, value_name: Option<&str>) -> CoreRe
     }
 }
 
+#[cfg(windows)]
 fn map_reg_err(err: std::io::Error, path: &str) -> CoreError {
     if err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5) {
         CoreError::ElevationRequired(format!("Access denied modifying {}", path))
     } else {
         CoreError::Io(err)
     }
+}
+
+#[cfg(not(windows))]
+pub fn delete_registry_item(_full_path: &str, _value_name: Option<&str>) -> CoreResult<()> {
+    Err(CoreError::InvalidInput(
+        "Windows registry operations are not supported on this platform".to_string(),
+    ))
 }
 
 /// Delete a file or directory safely. Returns `Ok(true)` if scheduled for deletion on reboot,
@@ -662,7 +1181,8 @@ pub fn delete_fs_item(
         )));
     }
 
-    if !path.exists() {
+    let symlink_meta = fs::symlink_metadata(path);
+    if !path.exists() && symlink_meta.is_err() {
         return Ok(false);
     }
 
@@ -670,7 +1190,14 @@ pub fn delete_fs_item(
         return Ok(false);
     }
 
-    let remove_res = if path.is_dir() {
+    let is_symlink = symlink_meta
+        .as_ref()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+
+    let remove_res = if is_symlink {
+        fs::remove_file(path)
+    } else if path.is_dir() {
         clear_readonly_recursive(path);
         fs::remove_dir_all(path)
     } else {
@@ -681,21 +1208,47 @@ pub fn delete_fs_item(
     match remove_res {
         Ok(()) => Ok(false),
         Err(err) => {
-            let os_code = err.raw_os_error();
-            // ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), ERROR_ACCESS_DENIED (5)
-            if schedule_reboot_on_lock && matches!(os_code, Some(32) | Some(33) | Some(145)) {
-                schedule_delete_on_reboot(path)?;
-                return Ok(true);
-            }
-            if os_code == Some(5) || err.kind() == std::io::ErrorKind::PermissionDenied {
-                if schedule_reboot_on_lock && is_process_elevated() {
+            #[cfg(windows)]
+            {
+                let os_code = err.raw_os_error();
+                // ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), ERROR_ACCESS_DENIED (5)
+                if schedule_reboot_on_lock && matches!(os_code, Some(32) | Some(33) | Some(145)) {
                     schedule_delete_on_reboot(path)?;
                     return Ok(true);
                 }
-                return Err(CoreError::ElevationRequired(format!(
-                    "Access denied deleting {}",
-                    path.display()
-                )));
+                if os_code == Some(5) || err.kind() == std::io::ErrorKind::PermissionDenied {
+                    if schedule_reboot_on_lock && is_process_elevated() {
+                        schedule_delete_on_reboot(path)?;
+                        return Ok(true);
+                    }
+                    return Err(CoreError::ElevationRequired(format!(
+                        "Access denied deleting {}",
+                        path.display()
+                    )));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = schedule_reboot_on_lock;
+                let os_code = err.raw_os_error();
+                if matches!(os_code, Some(libc::EACCES) | Some(libc::EPERM))
+                    || err.kind() == std::io::ErrorKind::PermissionDenied
+                {
+                    return Err(CoreError::ElevationRequired(format!(
+                        "Administrator privileges required to delete {}",
+                        path.display()
+                    )));
+                }
+            }
+            #[cfg(all(not(windows), not(target_os = "macos")))]
+            {
+                let _ = schedule_reboot_on_lock;
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    return Err(CoreError::ElevationRequired(format!(
+                        "Access denied deleting {}",
+                        path.display()
+                    )));
+                }
             }
             Err(CoreError::Io(err))
         }
@@ -796,7 +1349,12 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn is_process_elevated() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn is_process_elevated() -> bool {
     false
 }
@@ -874,7 +1432,7 @@ pub fn create_system_restore_point(_description: &str) -> CoreResult<bool> {
     Ok(false)
 }
 
-/// List saved `.reg` backup files sorted newest first.
+/// List saved `.reg` (Windows) and `.plist.json` (macOS) backup files sorted newest first.
 pub fn list_backups(backup_dir: &Path) -> Vec<BackupEntry> {
     let Ok(entries) = fs::read_dir(backup_dir) else {
         return Vec::new();
@@ -882,7 +1440,7 @@ pub fn list_backups(backup_dir: &Path) -> Vec<BackupEntry> {
     let mut results = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("reg") {
+        if !is_supported_backup_file(&path) {
             continue;
         }
         let filename = entry.file_name().to_string_lossy().to_string();
@@ -895,8 +1453,16 @@ pub fn list_backups(backup_dir: &Path) -> Vec<BackupEntry> {
             .ok()
             .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
             .unwrap_or_default();
-        // Parse app name from `<YYYYMMDD_HHMMSS>_<AppName>.reg`
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&filename);
+
+        // Parse app name from `<YYYYMMDD_HHMMSS>_<AppName>.reg` or `.plist.json`.
+        let lower_name = filename.to_ascii_lowercase();
+        let stem = if lower_name.ends_with(".plist.json") && filename.len() > 11 {
+            &filename[..filename.len() - 11]
+        } else {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&filename)
+        };
         let app_name = stem
             .splitn(3, '_')
             .nth(2)
@@ -917,19 +1483,16 @@ pub fn list_backups(backup_dir: &Path) -> Vec<BackupEntry> {
 }
 
 fn ensure_backup_path_contained(path: &Path, backup_dir: &Path) -> CoreResult<PathBuf> {
-    if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("reg")) != Some(true)
-    {
+    if !is_supported_backup_file(path) {
         return Err(CoreError::InvalidInput(
-            "Only .reg backup files are permitted".to_string(),
+            "Only .reg and .plist.json backup files are permitted".to_string(),
         ));
     }
     let canon_dir = fs::canonicalize(backup_dir)
         .map_err(|_| CoreError::NotFound("Backups directory does not exist".to_string()))?;
     let canon_file = fs::canonicalize(path)
         .map_err(|_| CoreError::NotFound(format!("Backup file not found: {}", path.display())))?;
-    let dir_norm = normalize_fs_path(&canon_dir);
-    let file_norm = normalize_fs_path(&canon_file);
-    if !file_norm.starts_with(&format!("{}\\", dir_norm)) {
+    if !canon_file.starts_with(&canon_dir) || canon_file == canon_dir {
         return Err(CoreError::SafetyBlocked(
             "Backup file path escapes backups directory".to_string(),
         ));
@@ -953,13 +1516,61 @@ fn decode_reg_file_text(bytes: &[u8]) -> String {
     }
 }
 
-/// Read and decode a `.reg` backup file safely for in-app preview.
+fn format_plist_backup_preview(bundle: &PlistBackupBundle) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Unbind macOS Plist Backup (v{})\n",
+        bundle.format_version
+    ));
+    out.push_str(&format!("# App: {}\n", bundle.app_name));
+    out.push_str(&format!("# Created: {}\n", bundle.created_at));
+    out.push_str(&format!("# Files: {}\n\n", bundle.entries.len()));
+
+    for entry in &bundle.entries {
+        out.push_str(&format!("=== {} ({}) ===\n", entry.original_path, entry.kind));
+        if !entry.xml_preview.is_empty() {
+            out.push_str(entry.xml_preview.trim_end());
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                use base64::Engine as _;
+                if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&entry.content_base64) {
+                    out.push_str(render_plist_xml_preview(&raw).trim_end());
+                } else {
+                    out.push_str("<unreadable plist payload>");
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                out.push_str("<plist payload>");
+            }
+        }
+        out.push_str("\n\n");
+    }
+    out
+}
+
+/// Read and decode a `.reg` or `.plist.json` backup file safely for in-app preview.
 pub fn preview_registry_backup(
     path: &Path,
     backup_dir: &Path,
     max_chars: usize,
 ) -> CoreResult<String> {
     let valid_path = ensure_backup_path_contained(path, backup_dir)?;
+    if is_plist_backup_file(&valid_path) {
+        let raw = fs::read_to_string(&valid_path)?;
+        let bundle: PlistBackupBundle = serde_json::from_str(&raw)?;
+        let text = format_plist_backup_preview(&bundle);
+        if text.chars().count() > max_chars {
+            let truncated: String = text.chars().take(max_chars).collect();
+            return Ok(format!(
+                "{}\n\n# --- Preview truncated (open file to inspect full content) ---",
+                truncated
+            ));
+        }
+        return Ok(text);
+    }
+
     let bytes = fs::read(&valid_path)?;
     let text = decode_reg_file_text(&bytes);
     if text.chars().count() > max_chars {
@@ -973,9 +1584,28 @@ pub fn preview_registry_backup(
     }
 }
 
-/// Check whether importing a `.reg` backup requires Administrator privileges (touches HKLM/HKCR/HKU).
+/// Check whether restoring a backup requires elevated privileges:
+/// - Windows `.reg`: touches HKLM / HKCR / HKU
+/// - macOS `.plist.json`: restores any plist under `/Library/`, `/System/`, `/usr/`,
+///   `/private/etc/`, `/etc/`, `/private/var/db/`, or `/var/db/`
 pub fn reg_backup_requires_elevation(path: &Path, backup_dir: &Path) -> CoreResult<bool> {
     let valid_path = ensure_backup_path_contained(path, backup_dir)?;
+    if is_plist_backup_file(&valid_path) {
+        let raw = fs::read_to_string(&valid_path)?;
+        let bundle: PlistBackupBundle = serde_json::from_str(&raw)?;
+        let needs_elev = bundle.entries.iter().any(|entry| {
+            let lower = normalize_fs_path(Path::new(&entry.original_path)).to_ascii_lowercase();
+            lower.starts_with("/library/")
+                || lower.starts_with("/system/")
+                || lower.starts_with("/usr/")
+                || lower.starts_with("/private/etc/")
+                || lower.starts_with("/etc/")
+                || lower.starts_with("/private/var/db/")
+                || lower.starts_with("/var/db/")
+        });
+        return Ok(needs_elev);
+    }
+
     let bytes = fs::read(&valid_path)?;
     let upper = decode_reg_file_text(&bytes).to_uppercase();
     Ok(upper.contains("[HKEY_LOCAL_MACHINE\\")
@@ -997,8 +1627,7 @@ pub fn restore_registry_backup(path: &Path) -> CoreResult<()> {
             path.display()
         )));
     }
-    if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("reg")) != Some(true)
-    {
+    if !is_reg_backup_file(path) {
         return Err(CoreError::InvalidInput(
             "Only .reg files can be restored".to_string(),
         ));
@@ -1032,12 +1661,116 @@ pub fn restore_registry_backup(path: &Path) -> CoreResult<()> {
     }
 }
 
-#[cfg(not(windows))]
+/// Restore a macOS `.plist.json` backup bundle back to each original `.plist` path after
+/// validating paths against safety guardrails and checking plist validity.
+#[cfg(target_os = "macos")]
+pub fn restore_registry_backup(path: &Path) -> CoreResult<()> {
+    use base64::Engine as _;
+
+    if !path.exists() {
+        return Err(CoreError::NotFound(format!(
+            "Backup file not found: {}",
+            path.display()
+        )));
+    }
+    if !is_plist_backup_file(path) {
+        return Err(CoreError::InvalidInput(
+            "Only .plist.json backup files can be restored on macOS".to_string(),
+        ));
+    }
+
+    let raw_json = fs::read_to_string(path)?;
+    let bundle: PlistBackupBundle = serde_json::from_str(&raw_json)?;
+
+    // Validate all entries before writing anything to disk.
+    let mut decoded_entries: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(bundle.entries.len());
+    for entry in &bundle.entries {
+        let target = PathBuf::from(&entry.original_path);
+        if !target.is_absolute()
+            || !entry
+                .original_path
+                .to_ascii_lowercase()
+                .ends_with(".plist")
+            || target
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(CoreError::SafetyBlocked(format!(
+                "Invalid restore target path in backup: {}",
+                entry.original_path
+            )));
+        }
+        if is_protected_path(&target) {
+            return Err(CoreError::SafetyBlocked(format!(
+                "Protected path cannot be overwritten by restore: {}",
+                entry.original_path
+            )));
+        }
+
+        let raw_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&entry.content_base64)
+            .map_err(|e| {
+                CoreError::InvalidInput(format!(
+                    "Invalid base64 payload for {}: {}",
+                    entry.original_path, e
+                ))
+            })?;
+
+        plist::Value::from_reader(std::io::Cursor::new(&raw_bytes)).map_err(|e| {
+            CoreError::InvalidInput(format!(
+                "Invalid plist content for {}: {}",
+                entry.original_path, e
+            ))
+        })?;
+
+        decoded_entries.push((target, raw_bytes));
+    }
+
+    for (target, raw_bytes) in decoded_entries {
+        if let Some(parent) = target.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                if matches!(err.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM))
+                    || err.kind() == std::io::ErrorKind::PermissionDenied
+                {
+                    return Err(CoreError::ElevationRequired(format!(
+                        "Administrator privileges required to restore {}",
+                        target.display()
+                    )));
+                }
+                return Err(CoreError::Io(err));
+            }
+        }
+        if let Err(err) = fs::write(&target, &raw_bytes) {
+            if matches!(err.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM))
+                || err.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                return Err(CoreError::ElevationRequired(format!(
+                    "Administrator privileges required to restore {}",
+                    target.display()
+                )));
+            }
+            return Err(CoreError::Io(err));
+        }
+
+        // Verify restored plist on disk parses cleanly.
+        plist::Value::from_file(&target).map_err(|e| {
+            CoreError::InvalidInput(format!(
+                "Restored plist failed validation for {}: {}",
+                target.display(),
+                e
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn restore_registry_backup(_path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-/// Safely delete a `.reg` backup file located inside `backup_dir`.
+/// Safely delete a `.reg` or `.plist.json` backup file located inside `backup_dir`.
 pub fn delete_backup_file(path: &Path, backup_dir: &Path) -> CoreResult<()> {
     let valid_path = ensure_backup_path_contained(path, backup_dir)?;
     fs::remove_file(valid_path)?;
@@ -1049,6 +1782,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[cfg(windows)]
     #[test]
     fn test_protected_paths_blocked() {
         assert!(is_protected_path(Path::new("C:\\")));
@@ -1060,6 +1794,164 @@ mod tests {
         assert!(is_protected_path(Path::new("C:\\Users")));
         assert!(is_protected_path(Path::new("C:\\Program Files\\Microsoft")));
         assert!(!is_protected_path(Path::new("C:\\Program Files\\MyCustomApp")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_protected_paths_blocked() {
+        assert!(is_protected_path(Path::new("/")));
+        assert!(is_protected_path(Path::new("/System")));
+        assert!(is_protected_path(Path::new("/System/Applications/Safari.app")));
+        assert!(is_protected_path(Path::new("/usr")));
+        assert!(is_protected_path(Path::new("/usr/bin/ls")));
+        assert!(is_protected_path(Path::new("/bin")));
+        assert!(is_protected_path(Path::new("/sbin")));
+        assert!(is_protected_path(Path::new("/private/var/db")));
+        assert!(is_protected_path(Path::new("/private/etc/hosts")));
+        assert!(is_protected_path(Path::new("/dev")));
+        assert!(is_protected_path(Path::new("/Volumes")));
+        assert!(is_protected_path(Path::new("/Volumes/Macintosh HD")));
+        assert!(is_protected_path(Path::new("/cores")));
+        assert!(is_protected_path(Path::new("/Applications")));
+        assert!(is_protected_path(Path::new("/Users")));
+        assert!(is_protected_path(Path::new("/Library")));
+        assert!(is_protected_path(Path::new("/Library/Application Support")));
+        assert!(is_protected_path(Path::new("/Library/LaunchDaemons")));
+        assert!(is_protected_path(Path::new("/Library/Preferences")));
+        assert!(is_protected_path(Path::new("/tmp/../System")));
+        assert!(is_protected_path(Path::new("/Applications/com.unbind.desktop.app")));
+        assert!(is_protected_path(Path::new("/Library/Preferences/com.apple.finder.plist")));
+
+        if let Ok(home) = std::env::var("HOME") {
+            let h = Path::new(&home);
+            assert!(is_protected_path(h));
+            assert!(is_protected_path(&h.join("Library")));
+            assert!(is_protected_path(&h.join("Library/Caches")));
+            assert!(is_protected_path(&h.join("Library/Preferences")));
+            assert!(is_protected_path(&h.join("Library/Application Support")));
+            assert!(is_protected_path(&h.join("Library/LaunchAgents")));
+            assert!(is_protected_path(&h.join("Library/Application Support/Unbind")));
+            assert!(is_protected_path(&h.join("Desktop")));
+            assert!(is_protected_path(&h.join("Documents")));
+            assert!(is_protected_path(&h.join("Downloads")));
+            assert!(is_protected_path(&h.join("Pictures")));
+            assert!(is_protected_path(&h.join("Music")));
+            assert!(is_protected_path(&h.join("Movies")));
+            assert!(is_protected_path(&h.join("Public")));
+            assert!(is_protected_path(&h.join(".ssh")));
+            assert!(is_protected_path(&h.join(".ssh/id_ed25519")));
+            assert!(is_protected_path(&h.join(".gnupg")));
+            assert!(is_protected_path(&h.join(".config")));
+            assert!(is_protected_path(&h.join("Library/Preferences/com.apple.dock.plist")));
+
+            // Allowed developer cache and third-party leftover paths:
+            assert!(!is_protected_path(&h.join("Library/Caches/com.apple.dt.Xcode")));
+            assert!(!is_protected_path(&h.join("Library/Developer/Xcode/DerivedData")));
+            assert!(!is_protected_path(&h.join("Library/Preferences/com.example.demo.plist")));
+            assert!(!is_protected_path(&h.join("Desktop/dev/my-project/target")));
+        }
+
+        assert!(!is_protected_path(Path::new("/Applications/ExampleApp.app")));
+        assert!(!is_protected_path(Path::new("/Library/Preferences/com.example.demo.plist")));
+        assert!(is_protected_path(Path::new("/var/db/receipts")));
+        assert!(is_protected_path(Path::new("/var/db/receipts/com.apple.pkg.Core.bom")));
+        assert!(!is_protected_path(Path::new("/var/db/receipts/com.example.demo.bom")));
+        assert!(!is_protected_path(Path::new("/private/var/db/receipts/com.example.demo.plist")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_plist_backup_preview_restore_and_delete() {
+        let dir = tempdir().unwrap();
+        let backup_dir = dir.path().join("backups");
+        let prefs_dir = dir.path().join("prefs");
+        fs::create_dir_all(&prefs_dir).unwrap();
+
+        let plist_path = prefs_dir.join("com.example.sandboxapp.plist");
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "AppLabel".to_string(),
+            plist::Value::String("Sandbox Demo".to_string()),
+        );
+        dict.insert("LaunchCount".to_string(), plist::Value::Integer(7.into()));
+        // Write as binary plist to verify binary -> XML preview conversion and lossless restore.
+        plist::Value::Dictionary(dict)
+            .to_file_binary(&plist_path)
+            .unwrap();
+
+        let item = LeftoverItem {
+            id: "plist-1".into(),
+            kind: LeftoverKind::PreferencePlist,
+            path: plist_path.to_string_lossy().to_string(),
+            value_name: None,
+            size_bytes: 0,
+            confidence: crate::models::ConfidenceLevel::High,
+            reason: "Unit test plist".into(),
+            reason_code: "unit_test".into(),
+            reason_param: None,
+            selected_by_default: true,
+            requires_elevation: false,
+        };
+
+        let backup = export_plist_backup(&[item], "Sandbox Demo", &backup_dir)
+            .unwrap()
+            .expect("plist backup should be created");
+        assert!(backup.exists());
+        assert!(backup
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".plist.json"));
+
+        // Verify list_backups discovers the .plist.json entry.
+        let listed = list_backups(&backup_dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].app_name, "Sandbox Demo");
+
+        // Verify XML preview and elevation detection.
+        let preview = preview_registry_backup(&backup, &backup_dir, 4000).unwrap();
+        assert!(preview.contains("Sandbox Demo"));
+        assert!(preview.contains("<key>AppLabel</key>"));
+        assert!(!reg_backup_requires_elevation(&backup, &backup_dir).unwrap());
+
+        // Delete original plist and verify restore recreates it with identical contents.
+        delete_fs_item(&plist_path, false, false).unwrap();
+        assert!(!plist_path.exists());
+
+        restore_registry_backup(&backup).unwrap();
+        assert!(plist_path.exists());
+        let restored = plist::Value::from_file(&plist_path).unwrap();
+        let restored_dict = restored.as_dictionary().unwrap();
+        assert_eq!(
+            restored_dict.get("AppLabel").and_then(|v| v.as_string()),
+            Some("Sandbox Demo")
+        );
+
+        // Verify path-escape check blocks files outside backup_dir.
+        let outside = dir.path().join("outside.plist.json");
+        fs::write(&outside, "{}").unwrap();
+        assert!(preview_registry_backup(&outside, &backup_dir, 1000).is_err());
+
+        // Verify elevation detection flags system /Library/ plist targets.
+        let system_backup = backup_dir.join("20260101_000000_SystemHelper.plist.json");
+        let sys_bundle = PlistBackupBundle {
+            format_version: 1,
+            app_name: "SystemHelper".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            entries: vec![PlistBackupRecord {
+                original_path: "/Library/LaunchDaemons/com.example.helper.plist".to_string(),
+                kind: "launchDaemon".to_string(),
+                content_base64: String::new(),
+                xml_preview: String::new(),
+            }],
+        };
+        fs::write(&system_backup, serde_json::to_string(&sys_bundle).unwrap()).unwrap();
+        assert!(reg_backup_requires_elevation(&system_backup, &backup_dir).unwrap());
+        delete_backup_file(&system_backup, &backup_dir).unwrap();
+
+        // Clean up backup file through guarded API.
+        delete_backup_file(&backup, &backup_dir).unwrap();
+        assert!(!backup.exists());
     }
 
     #[test]
@@ -1086,6 +1978,7 @@ mod tests {
         assert!(!is_generic_token("7-Zip"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_registry_backup_and_safe_delete_sandbox() {
         let dir = tempdir().unwrap();

@@ -1,20 +1,27 @@
+#[cfg(windows)]
 use crate::discovery::size::uwp_package_data_dir;
 use crate::models::{
-    AppKind, Arch, ConfidenceLevel, InstallScope, InstallTrace, InstalledApp, LeftoverItem,
-    LeftoverKind, PackageManagerKind,
+    AppKind, ConfidenceLevel, InstallTrace, InstalledApp, LeftoverItem, LeftoverKind,
 };
-use crate::safety::{
-    is_generic_token, is_protected_path, is_protected_registry_key, normalize_fs_path,
-    open_predef_hive, split_registry_path,
-};
+#[cfg(not(target_os = "macos"))]
+use crate::models::{Arch, InstallScope, PackageManagerKind};
+#[cfg(windows)]
+use crate::safety::{is_protected_registry_key, open_predef_hive, split_registry_path};
+use crate::safety::{is_generic_token, is_protected_path, normalize_fs_path};
+#[cfg(windows)]
 use crate::startup::enumerate_third_party_scheduled_tasks;
+#[cfg(not(target_os = "macos"))]
 use crate::unlocker::resolve_shortcut_target;
+#[cfg(windows)]
 use rayon::prelude::*;
+#[cfg(windows)]
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+#[cfg(windows)]
 use winreg::enums::*;
+#[cfg(windows)]
 use winreg::RegKey;
 
 #[derive(Debug, Clone)]
@@ -238,7 +245,7 @@ fn strip_company_suffix(pub_name: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_item(
+pub(crate) fn make_item(
     kind: LeftoverKind,
     path: String,
     value_name: Option<String>,
@@ -266,6 +273,7 @@ fn make_item(
 }
 
 /// Run a multi-threaded deep leftover scan for an installed (or recently uninstalled) app.
+#[cfg(windows)]
 pub fn scan_leftovers(app: &InstalledApp, trace: Option<&InstallTrace>) -> Vec<LeftoverItem> {
     let anchors = SearchAnchors::from_app(app);
 
@@ -319,8 +327,24 @@ pub fn scan_leftovers(app: &InstalledApp, trace: Option<&InstallTrace>) -> Vec<L
     deduped
 }
 
-/// Build a synthetic InstalledApp target from any dropped file, `.lnk` shortcut, or folder path
+#[cfg(target_os = "macos")]
+pub fn scan_leftovers(app: &InstalledApp, trace: Option<&InstallTrace>) -> Vec<LeftoverItem> {
+    crate::uninstaller::macos_leftover::scan_macos_leftovers(app, trace)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn scan_leftovers(_app: &InstalledApp, _trace: Option<&InstallTrace>) -> Vec<LeftoverItem> {
+    Vec::new()
+}
+
+/// Build a synthetic InstalledApp target from any dropped file, shortcut, `.app`, or folder path
 /// for Force Removal.
+#[cfg(target_os = "macos")]
+pub fn build_force_target_from_path(raw_path: &Path) -> InstalledApp {
+    crate::uninstaller::macos_leftover::build_macos_force_target_from_path(raw_path)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn build_force_target_from_path(raw_path: &Path) -> InstalledApp {
     let resolved = if raw_path
         .extension()
@@ -388,9 +412,12 @@ pub fn build_force_target_from_path(raw_path: &Path) -> InstalledApp {
         tracked_trace_id: None,
         package_manager: PackageManagerKind::None,
         size_measured: false,
+        bundle_id: String::new(),
+        cask_token: String::new(),
     }
 }
 
+#[cfg(windows)]
 fn scan_filesystem_leftovers(anchors: &SearchAnchors) -> Vec<LeftoverItem> {
     let mut items = Vec::new();
 
@@ -494,6 +521,7 @@ fn scan_filesystem_leftovers(anchors: &SearchAnchors) -> Vec<LeftoverItem> {
     items
 }
 
+#[cfg(windows)]
 fn scan_fs_container(container: &Path, anchors: &SearchAnchors) -> Vec<LeftoverItem> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir(container) else {
@@ -573,6 +601,7 @@ fn scan_fs_container(container: &Path, anchors: &SearchAnchors) -> Vec<LeftoverI
     found
 }
 
+#[cfg(windows)]
 fn scan_shortcuts_dir(dir: &Path, anchors: &SearchAnchors, out: &mut Vec<LeftoverItem>) {
     for entry in walkdir::WalkDir::new(dir)
         .max_depth(3)
@@ -651,6 +680,7 @@ fn scan_shortcuts_dir(dir: &Path, anchors: &SearchAnchors, out: &mut Vec<Leftove
     }
 }
 
+#[cfg(windows)]
 fn scan_registry_leftovers(anchors: &SearchAnchors) -> Vec<LeftoverItem> {
     let mut items = Vec::new();
 
@@ -797,6 +827,7 @@ fn scan_registry_leftovers(anchors: &SearchAnchors) -> Vec<LeftoverItem> {
     items
 }
 
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn scan_reg_values_referencing_path(
     hive_name: &str,
@@ -832,6 +863,7 @@ fn scan_reg_values_referencing_path(
     }
 }
 
+#[cfg(windows)]
 fn scan_app_paths(inst_norm: &str, out: &mut Vec<LeftoverItem>) {
     let base_sub = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths";
     for (hive_name, hkey, needs_elev) in [
@@ -867,6 +899,7 @@ fn scan_app_paths(inst_norm: &str, out: &mut Vec<LeftoverItem>) {
     }
 }
 
+#[cfg(windows)]
 fn scan_services_referencing_path(inst_norm: &str, out: &mut Vec<LeftoverItem>) {
     let base_sub = "SYSTEM\\CurrentControlSet\\Services";
     let root = RegKey::predef(HKEY_LOCAL_MACHINE);
@@ -897,6 +930,7 @@ fn scan_services_referencing_path(inst_norm: &str, out: &mut Vec<LeftoverItem>) 
 
 /// Scan Explorer shell context menu verbs & `Applications\<exe>` file associations under
 /// HKCU\Software\Classes and HKLM\SOFTWARE\Classes referencing `inst_norm`.
+#[cfg(windows)]
 fn scan_shell_context_menus(inst_norm: &str, out: &mut Vec<LeftoverItem>) {
     let shell_parents = [
         "Software\\Classes\\*\\shell",
@@ -982,6 +1016,7 @@ fn scan_shell_context_menus(inst_norm: &str, out: &mut Vec<LeftoverItem>) {
 
 /// Scan third-party Windows Scheduled Tasks whose command targets the application directory
 /// or whose task name matches the application anchor.
+#[cfg(windows)]
 fn scan_scheduled_task_leftovers(anchors: &SearchAnchors) -> Vec<LeftoverItem> {
     let mut items = Vec::new();
     let tasks = enumerate_third_party_scheduled_tasks();
@@ -1027,6 +1062,7 @@ fn scan_scheduled_task_leftovers(anchors: &SearchAnchors) -> Vec<LeftoverItem> {
     items
 }
 
+#[cfg(windows)]
 fn append_trace_leftovers(trace: &InstallTrace, out: &mut Vec<LeftoverItem>) {
     for dir_str in &trace.added_dirs {
         let p = Path::new(dir_str);
@@ -1161,6 +1197,7 @@ pub fn compute_dir_size_bounded(dir: &Path, max_files: usize) -> u64 {
     total
 }
 
+#[cfg(windows)]
 pub fn path_likely_needs_elevation(path: &Path) -> bool {
     let norm = normalize_fs_path(path);
     norm.contains("\\program files\\")
@@ -1169,9 +1206,47 @@ pub fn path_likely_needs_elevation(path: &Path) -> bool {
         || norm.contains("\\users\\public\\")
 }
 
+#[cfg(target_os = "macos")]
+pub fn path_likely_needs_elevation(path: &Path) -> bool {
+    let lower = normalize_fs_path(path).to_ascii_lowercase();
+    if lower.starts_with("/library/")
+        || lower.starts_with("/var/db/")
+        || lower.starts_with("/private/var/db/")
+        || lower.starts_with("/system/")
+        || lower.starts_with("/usr/")
+    {
+        return true;
+    }
+
+    // Check actual write permission on the path (and its parent directory for unlinking).
+    if let Some(parent) = path.parent() {
+        if parent.exists() && !is_path_writable_unix(parent) {
+            return true;
+        }
+    }
+    path.exists() && !is_path_writable_unix(path)
+}
+
+#[cfg(target_os = "macos")]
+fn is_path_writable_unix(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(cstr.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn path_likely_needs_elevation(path: &Path) -> bool {
+    let lower = normalize_fs_path(path).to_ascii_lowercase();
+    lower.starts_with("/usr/") || lower.starts_with("/etc/") || lower.starts_with("/opt/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{Arch, InstallScope, PackageManagerKind};
 
     #[test]
     fn test_strip_version_and_noise() {
@@ -1188,6 +1263,11 @@ mod tests {
 
     #[test]
     fn test_anchor_matching_rejects_generic_names() {
+        let install_loc = if cfg!(windows) {
+            "C:\\Users\\Test\\AppData\\Local\\Programs\\Obsidian"
+        } else {
+            "/Applications/Obsidian.app"
+        };
         let app = InstalledApp {
             id: "test".into(),
             name: "Obsidian 1.7.4".into(),
@@ -1195,7 +1275,7 @@ mod tests {
             version: "1.7.4".into(),
             install_date: String::new(),
             estimated_size_kb: 0,
-            install_location: "C:\\Users\\Test\\AppData\\Local\\Programs\\Obsidian".into(),
+            install_location: install_loc.into(),
             uninstall_string: String::new(),
             quiet_uninstall_string: String::new(),
             display_icon: String::new(),
@@ -1216,10 +1296,12 @@ mod tests {
             tracked_trace_id: None,
             package_manager: PackageManagerKind::None,
             size_measured: false,
+            bundle_id: String::new(),
+            cask_token: String::new(),
         };
         let anchors = SearchAnchors::from_app(&app);
         let hit = anchors.match_name("Obsidian").unwrap();
-        assert_eq!(hit.reason_code, "exact_install_folder");
+        assert!(hit.reason_code == "exact_install_folder" || hit.reason_code == "exact_app_name");
         assert!(anchors.match_name("Microsoft").is_none());
         assert!(anchors.match_name("Windows").is_none());
         assert!(anchors.match_name("Temp").is_none());

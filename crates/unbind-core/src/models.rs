@@ -23,12 +23,34 @@ pub enum CoreError {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlatformKind {
+    #[default]
+    Windows,
+    Macos,
+    Linux,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformCapabilities {
+    pub has_registry: bool,
+    pub has_restore_points: bool,
+    pub has_etw_tracker: bool,
+    pub has_shell_integration: bool,
+    pub has_portable_mode: bool,
+    pub has_separate_store_tab: bool,
+    pub package_manager_name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AppKind {
     Win32,
     Msi,
     StoreApp,
+    MacApp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +66,7 @@ pub enum Arch {
     X64,
     X86,
     Arm64,
+    Universal,
     Neutral,
 }
 
@@ -55,6 +78,7 @@ pub enum PackageManagerKind {
     Winget,
     Scoop,
     Chocolatey,
+    Homebrew,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +115,10 @@ pub struct InstalledApp {
     pub package_manager: PackageManagerKind,
     #[serde(default)]
     pub size_measured: bool,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub cask_token: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +131,9 @@ pub enum LeftoverKind {
     Shortcut,
     ScheduledTask,
     Service,
+    LaunchAgent,
+    LaunchDaemon,
+    PreferencePlist,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +245,9 @@ pub enum StartupSource {
     StartupFolderUser,
     StartupFolderCommon,
     ScheduledTask,
+    MacLaunchAgentUser,
+    MacLaunchAgentGlobal,
+    MacLaunchDaemon,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,6 +466,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub window_bounds: Option<WindowBounds>,
+    #[serde(default)]
+    pub dev_workspace_roots: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -452,6 +488,7 @@ impl Default for AppSettings {
             close_to_tray: false,
             auto_check_updates: true,
             window_bounds: None,
+            dev_workspace_roots: Vec::new(),
         }
     }
 }
@@ -465,6 +502,14 @@ pub struct SystemStatus {
     pub data_dir: String,
     pub windows_version: String,
     pub app_version: String,
+    #[serde(default)]
+    pub platform: PlatformKind,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub capabilities: PlatformCapabilities,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,4 +601,239 @@ pub enum ExportFormat {
     Html,
     Csv,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DevCacheCategory {
+    AppleXcode,
+    PackageManagers,
+    IdeAndEditors,
+    ContainersAndAi,
+    WorkspaceArtifacts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DevCacheSource {
+    Global,
+    Workspace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DevCacheSafety {
+    Safe,
+    Review,
+    Advisory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCacheChild {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub last_modified_days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCacheItem {
+    pub id: String,
+    pub name: String,
+    pub ecosystem: String,
+    pub category: DevCacheCategory,
+    pub source: DevCacheSource,
+    pub safety: DevCacheSafety,
+    pub path: String,
+    pub project_root: Option<String>,
+    pub project_name: Option<String>,
+    pub artifact_kind: Option<String>,
+    pub size_bytes: u64,
+    pub item_count: u64,
+    pub last_modified_days: Option<u32>,
+    pub is_active_project: bool,
+    pub description_code: String,
+    pub advisory_command: Option<String>,
+    #[serde(default)]
+    pub children: Vec<DevCacheChild>,
+    pub selected_by_default: bool,
+    pub requires_elevation: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCacheScanProgress {
+    pub phase: String,
+    pub scanned_count: usize,
+    pub total_reclaimable_bytes: u64,
+    pub current_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCacheScanResult {
+    pub items: Vec<DevCacheItem>,
+    pub total_bytes: u64,
+    pub safe_bytes: u64,
+    pub review_bytes: u64,
+    pub workspace_bytes: u64,
+    pub scanned_at: String,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCacheCleanTarget {
+    pub id: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub requires_elevation: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCacheCleanOptions {
+    pub use_recycle_bin: bool,
+}
+
+impl Default for DevCacheCleanOptions {
+    fn default() -> Self {
+        Self {
+            use_recycle_bin: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCacheCleanItemResult {
+    pub item_id: String,
+    pub path: String,
+    pub success: bool,
+    pub freed_bytes: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCacheCleanReport {
+    pub succeeded: usize,
+    pub failed: usize,
+    pub freed_bytes: u64,
+    pub details: Vec<DevCacheCleanItemResult>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_platform_and_dev_cache_serde_camel_case() {
+        let caps = PlatformCapabilities {
+            has_registry: false,
+            has_restore_points: false,
+            has_etw_tracker: false,
+            has_shell_integration: false,
+            has_portable_mode: false,
+            has_separate_store_tab: false,
+            package_manager_name: "homebrew".to_string(),
+        };
+        let status = SystemStatus {
+            is_elevated: false,
+            worker_connected: false,
+            portable_mode: false,
+            data_dir: "/tmp/unbind".to_string(),
+            windows_version: "macOS 15.0 (Apple Silicon)".to_string(),
+            app_version: "0.6.0".to_string(),
+            platform: PlatformKind::Macos,
+            os_version: "macOS 15.0 (Apple Silicon)".to_string(),
+            arch: "aarch64".to_string(),
+            capabilities: caps,
+        };
+        let val = serde_json::to_value(&status).unwrap();
+        assert_eq!(val["platform"], "macos");
+        assert_eq!(val["osVersion"], "macOS 15.0 (Apple Silicon)");
+        assert_eq!(val["arch"], "aarch64");
+        assert_eq!(val["capabilities"]["hasRegistry"], false);
+        assert_eq!(val["capabilities"]["hasRestorePoints"], false);
+        assert_eq!(val["capabilities"]["hasEtwTracker"], false);
+        assert_eq!(val["capabilities"]["hasShellIntegration"], false);
+        assert_eq!(val["capabilities"]["hasPortableMode"], false);
+        assert_eq!(val["capabilities"]["hasSeparateStoreTab"], false);
+        assert_eq!(val["capabilities"]["packageManagerName"], "homebrew");
+
+        assert_eq!(serde_json::to_value(AppKind::MacApp).unwrap(), "macApp");
+        assert_eq!(serde_json::to_value(Arch::Universal).unwrap(), "universal");
+        assert_eq!(
+            serde_json::to_value(PackageManagerKind::Homebrew).unwrap(),
+            "homebrew"
+        );
+        assert_eq!(
+            serde_json::to_value(LeftoverKind::LaunchAgent).unwrap(),
+            "launchAgent"
+        );
+        assert_eq!(
+            serde_json::to_value(LeftoverKind::LaunchDaemon).unwrap(),
+            "launchDaemon"
+        );
+        assert_eq!(
+            serde_json::to_value(LeftoverKind::PreferencePlist).unwrap(),
+            "preferencePlist"
+        );
+        assert_eq!(
+            serde_json::to_value(StartupSource::MacLaunchAgentUser).unwrap(),
+            "macLaunchAgentUser"
+        );
+        assert_eq!(
+            serde_json::to_value(StartupSource::MacLaunchAgentGlobal).unwrap(),
+            "macLaunchAgentGlobal"
+        );
+        assert_eq!(
+            serde_json::to_value(StartupSource::MacLaunchDaemon).unwrap(),
+            "macLaunchDaemon"
+        );
+
+        let item = DevCacheItem {
+            id: "xcode-derived".to_string(),
+            name: "Xcode DerivedData".to_string(),
+            ecosystem: "xcode".to_string(),
+            category: DevCacheCategory::AppleXcode,
+            source: DevCacheSource::Global,
+            safety: DevCacheSafety::Safe,
+            path: "/Users/test/Library/Developer/Xcode/DerivedData".to_string(),
+            project_root: None,
+            project_name: None,
+            artifact_kind: None,
+            size_bytes: 1024,
+            item_count: 10,
+            last_modified_days: Some(3),
+            is_active_project: false,
+            description_code: "xcode_derived_data".to_string(),
+            advisory_command: None,
+            children: vec![DevCacheChild {
+                id: "child-1".to_string(),
+                name: "Demo-abc".to_string(),
+                path: "/Users/test/Library/Developer/Xcode/DerivedData/Demo-abc".to_string(),
+                size_bytes: 1024,
+                last_modified_days: Some(3),
+            }],
+            selected_by_default: true,
+            requires_elevation: false,
+        };
+        let item_val = serde_json::to_value(&item).unwrap();
+        assert_eq!(item_val["category"], "appleXcode");
+        assert_eq!(item_val["source"], "global");
+        assert_eq!(item_val["safety"], "safe");
+        assert_eq!(item_val["sizeBytes"], 1024);
+        assert_eq!(item_val["itemCount"], 10);
+        assert_eq!(item_val["lastModifiedDays"], 3);
+        assert_eq!(item_val["isActiveProject"], false);
+        assert_eq!(item_val["descriptionCode"], "xcode_derived_data");
+        assert_eq!(item_val["selectedByDefault"], true);
+        assert_eq!(item_val["requiresElevation"], false);
+        assert_eq!(item_val["children"][0]["sizeBytes"], 1024);
+    }
 }

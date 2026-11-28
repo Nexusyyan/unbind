@@ -1,18 +1,23 @@
 pub mod leftover;
+#[cfg(target_os = "macos")]
+pub mod macos_leftover;
 
+#[cfg(not(target_os = "macos"))]
 use crate::discovery::appx::remove_appx_package;
 use crate::models::{
-    AppKind, CleanupItemResult, CleanupOptions, CleanupReport, CoreError, CoreResult,
-    InstalledApp, LeftoverItem, LeftoverKind, UninstallExecutionResult,
+    CleanupItemResult, CleanupOptions, CleanupReport, CoreError, CoreResult, InstalledApp,
+    LeftoverItem, LeftoverKind, UninstallExecutionResult,
 };
+#[cfg(not(target_os = "macos"))]
+use crate::models::AppKind;
 use crate::safety::{
     create_system_restore_point, delete_fs_item, delete_registry_item, export_registry_backup,
 };
 use crate::unlocker::{find_locking_processes, terminate_processes};
 use std::path::{Path, PathBuf};
 
-/// Run an application's native uninstaller (Win32, MSI, or UWP/MSIX) and wait for the entire
-/// uninstaller process tree (using a Windows Job Object) to finish.
+/// Run an application's native uninstaller (Win32/MSI/Store on Windows, Homebrew Cask / review flow on macOS).
+#[cfg(not(target_os = "macos"))]
 pub fn run_native_uninstaller(
     app: &InstalledApp,
     quiet: bool,
@@ -54,6 +59,110 @@ pub fn run_native_uninstaller(
     run_command_with_job_tree_wait(&cmd, 600)
 }
 
+#[cfg(target_os = "macos")]
+pub fn run_native_uninstaller(
+    app: &InstalledApp,
+    _quiet: bool,
+) -> CoreResult<UninstallExecutionResult> {
+    let norm_loc = crate::safety::normalize_fs_path(Path::new(&app.install_location))
+        .to_ascii_lowercase();
+    if app.is_system_component
+        || app.bundle_id.to_ascii_lowercase().starts_with("com.apple.")
+        || norm_loc.starts_with("/system/")
+    {
+        return Err(CoreError::SafetyBlocked(format!(
+            "Protected macOS system application '{}' cannot be uninstalled",
+            app.name
+        )));
+    }
+
+    if app.package_manager == crate::models::PackageManagerKind::Homebrew
+        && !app.cask_token.trim().is_empty()
+    {
+        let token = app.cask_token.trim();
+        let valid_token = !token.starts_with('-')
+            && token.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'+' | b'.')
+            });
+        if valid_token {
+            if let Some(brew_bin) = find_brew_binary_macos() {
+                let output = std::process::Command::new(&brew_bin)
+                    .args(["uninstall", "--cask", token])
+                    .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                    .env("HOMEBREW_NO_ENV_HINTS", "1")
+                    .env("NONINTERACTIVE", "1")
+                    .output()?;
+                let exit_code = output.status.code();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if output.status.success() {
+                    return Ok(UninstallExecutionResult {
+                        launched: true,
+                        exit_code,
+                        timed_out: false,
+                        message: format!("Uninstalled Homebrew Cask '{}'", token),
+                    });
+                }
+                let lower_err = stderr.to_ascii_lowercase();
+                if lower_err.contains("permission denied") || lower_err.contains("sudo") {
+                    return Err(CoreError::ElevationRequired(format!(
+                        "Administrator privileges required to uninstall Homebrew Cask '{}'",
+                        token
+                    )));
+                }
+                let summary = stderr
+                    .lines()
+                    .chain(stdout.lines())
+                    .rfind(|l| !l.trim().is_empty())
+                    .unwrap_or("brew uninstall exited with non-zero status")
+                    .trim()
+                    .to_string();
+                return Ok(UninstallExecutionResult {
+                    launched: true,
+                    exit_code,
+                    timed_out: false,
+                    message: summary,
+                });
+            }
+        }
+    }
+
+    Ok(UninstallExecutionResult {
+        launched: true,
+        exit_code: Some(0),
+        timed_out: false,
+        message: format!(
+            "Ready to remove {} and review macOS leftovers",
+            app.name
+        ),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn find_brew_binary_macos() -> Option<PathBuf> {
+    for candidate in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let out = std::process::Command::new("/usr/bin/which")
+        .arg("brew")
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !path_str.is_empty() {
+            let p = PathBuf::from(path_str);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
 fn normalize_msi_uninstall_command(cmd: &str, quiet: bool) -> String {
     let lower = cmd.to_lowercase();
     if lower.contains("msiexec") {
@@ -268,7 +377,12 @@ pub fn execute_cleanup(
             .filter(|i| {
                 matches!(
                     i.kind,
-                    LeftoverKind::Directory | LeftoverKind::File | LeftoverKind::Shortcut
+                    LeftoverKind::Directory
+                        | LeftoverKind::File
+                        | LeftoverKind::Shortcut
+                        | LeftoverKind::PreferencePlist
+                        | LeftoverKind::LaunchAgent
+                        | LeftoverKind::LaunchDaemon
                 )
             })
             .map(|i| PathBuf::from(&i.path))
@@ -281,12 +395,12 @@ pub fn execute_cleanup(
         }
     }
 
-    // Delete services & scheduled tasks first so running background services release file locks
-    // before directory removal, then delete deeper paths before parent directories.
+    // Delete services, LaunchDaemons, LaunchAgents, and scheduled tasks first so running
+    // background jobs release file locks before directory removal, then delete deeper paths first.
     let mut ordered: Vec<&LeftoverItem> = items.iter().collect();
     ordered.sort_by_key(|a| {
         let phase = match a.kind {
-            LeftoverKind::Service => 0u8,
+            LeftoverKind::Service | LeftoverKind::LaunchDaemon | LeftoverKind::LaunchAgent => 0u8,
             LeftoverKind::ScheduledTask => 1u8,
             _ => 2u8,
         };
@@ -306,13 +420,26 @@ pub fn execute_cleanup(
             LeftoverKind::RegistryValue => {
                 delete_registry_item(&item.path, item.value_name.as_deref()).map(|()| false)
             }
-            LeftoverKind::Directory | LeftoverKind::File | LeftoverKind::Shortcut => {
-                delete_fs_item(
-                    Path::new(&item.path),
-                    options.use_recycle_bin,
-                    options.schedule_reboot_on_lock,
-                )
-            }
+            LeftoverKind::LaunchAgent => delete_launchd_item(
+                Path::new(&item.path),
+                false,
+                options.use_recycle_bin,
+                options.schedule_reboot_on_lock,
+            ),
+            LeftoverKind::LaunchDaemon => delete_launchd_item(
+                Path::new(&item.path),
+                true,
+                options.use_recycle_bin,
+                options.schedule_reboot_on_lock,
+            ),
+            LeftoverKind::Directory
+            | LeftoverKind::File
+            | LeftoverKind::Shortcut
+            | LeftoverKind::PreferencePlist => delete_fs_item(
+                Path::new(&item.path),
+                options.use_recycle_bin,
+                options.schedule_reboot_on_lock,
+            ),
             LeftoverKind::ScheduledTask => delete_scheduled_task(&item.path).map(|()| false),
         };
 
@@ -356,6 +483,52 @@ pub fn execute_cleanup(
     })
 }
 
+#[cfg(target_os = "macos")]
+fn delete_launchd_item(
+    plist_path: &Path,
+    is_daemon: bool,
+    use_recycle_bin: bool,
+    schedule_reboot_on_lock: bool,
+) -> CoreResult<bool> {
+    if crate::safety::is_protected_path(plist_path) {
+        return Err(CoreError::SafetyBlocked(format!(
+            "Protected launchd plist cannot be deleted: {}",
+            plist_path.display()
+        )));
+    }
+    if plist_path.exists() {
+        bootout_launchd_plist(plist_path, is_daemon);
+    }
+    delete_fs_item(plist_path, use_recycle_bin, schedule_reboot_on_lock)
+}
+
+#[cfg(target_os = "macos")]
+fn bootout_launchd_plist(plist_path: &Path, is_daemon: bool) {
+    let lower = crate::safety::normalize_fs_path(plist_path).to_ascii_lowercase();
+    let domain = if is_daemon || lower.starts_with("/library/launchdaemons/") {
+        "system".to_string()
+    } else {
+        let uid = unsafe { libc::geteuid() };
+        format!("gui/{}", uid)
+    };
+    let _ = std::process::Command::new("/bin/launchctl")
+        .arg("bootout")
+        .arg(&domain)
+        .arg(plist_path)
+        .output();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn delete_launchd_item(
+    plist_path: &Path,
+    _is_daemon: bool,
+    use_recycle_bin: bool,
+    schedule_reboot_on_lock: bool,
+) -> CoreResult<bool> {
+    delete_fs_item(plist_path, use_recycle_bin, schedule_reboot_on_lock)
+}
+
+#[cfg(windows)]
 fn delete_scheduled_task(task_name: &str) -> CoreResult<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -382,7 +555,13 @@ fn delete_scheduled_task(task_name: &str) -> CoreResult<()> {
     }
 }
 
+#[cfg(not(windows))]
+fn delete_scheduled_task(_task_name: &str) -> CoreResult<()> {
+    Ok(())
+}
+
 /// Extract service short name from `HKLM\SYSTEM\CurrentControlSet\Services\<Name>` or bare `<Name>`.
+#[cfg(windows)]
 fn extract_service_name(service_ref: &str) -> Option<&str> {
     let trimmed = service_ref.trim().trim_end_matches('\\');
     if trimmed.is_empty() {

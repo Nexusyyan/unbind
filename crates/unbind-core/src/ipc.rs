@@ -1,13 +1,17 @@
 use crate::discovery::appx::remove_appx_package;
 use crate::etw_tracker::EtwTrackerManager;
 use crate::models::{
-    CleanupOptions, CoreError, CoreResult, InstalledApp, LeftoverItem, StartupItem,
+    CleanupOptions, CoreError, CoreResult, DevCacheCleanItemResult, DevCacheCleanOptions,
+    DevCacheCleanReport, DevCacheCleanTarget, InstalledApp, LeftoverItem, StartupItem,
 };
-use crate::safety::{create_system_restore_point, restore_registry_backup};
+use crate::safety::{
+    create_system_restore_point, delete_fs_item, normalize_fs_path, restore_registry_backup,
+};
 use crate::startup::{delete_startup_item, set_startup_enabled};
 use crate::uninstaller::{execute_cleanup, run_native_uninstaller};
 use crate::unlocker::{find_locking_processes, terminate_processes};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -74,6 +78,10 @@ pub enum WorkerRequest {
     },
     CancelEtwTrack {
         session_id: String,
+    },
+    CleanDevCaches {
+        targets: Vec<DevCacheCleanTarget>,
+        options: DevCacheCleanOptions,
     },
 }
 
@@ -183,11 +191,71 @@ pub fn dispatch_worker_request(req: WorkerRequest) -> WorkerResponse {
             let stopped = worker_etw_manager().cancel_session(&session_id);
             Ok(serde_json::json!({ "cancelled": stopped }))
         }
+        WorkerRequest::CleanDevCaches { targets, options } => {
+            let report = execute_dev_cache_cleanup(&targets, &options);
+            Ok(serde_json::to_value(report)?)
+        }
     })();
 
     match result {
         Ok(val) => WorkerResponse::Ok(val),
         Err(err) => WorkerResponse::Err(err.to_string()),
+    }
+}
+
+fn execute_dev_cache_cleanup(
+    targets: &[DevCacheCleanTarget],
+    options: &DevCacheCleanOptions,
+) -> DevCacheCleanReport {
+    // Delete deeper paths before shallower ancestors and deduplicate normalized paths.
+    let mut ordered: Vec<&DevCacheCleanTarget> = targets.iter().collect();
+    ordered.sort_by_key(|t| std::cmp::Reverse(t.path.len()));
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut details = Vec::with_capacity(ordered.len());
+
+    for target in ordered {
+        let p = Path::new(&target.path);
+        let norm_key = normalize_fs_path(p).to_ascii_lowercase();
+        if !seen.insert(norm_key) {
+            continue;
+        }
+
+        let existed = p.exists() || std::fs::symlink_metadata(p).is_ok();
+        match delete_fs_item(p, options.use_recycle_bin, false) {
+            Ok(_) => {
+                succeeded += 1;
+                let item_freed = if existed { target.size_bytes } else { 0 };
+                freed_bytes = freed_bytes.saturating_add(item_freed);
+                details.push(DevCacheCleanItemResult {
+                    item_id: target.id.clone(),
+                    path: target.path.clone(),
+                    success: true,
+                    freed_bytes: item_freed,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                details.push(DevCacheCleanItemResult {
+                    item_id: target.id.clone(),
+                    path: target.path.clone(),
+                    success: false,
+                    freed_bytes: 0,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    DevCacheCleanReport {
+        succeeded,
+        failed,
+        freed_bytes,
+        details,
     }
 }
 
@@ -278,7 +346,96 @@ fn watch_parent_exit(parent_pid: u32) {
     }
 }
 
-#[cfg(not(windows))]
+/// Run the standalone elevated worker loop on macOS: connects to the parent UI's
+/// Unix Domain Socket, authenticates with the session token, watches parent PID
+/// via `libc::kill(parent_pid, 0)` every 1 second so it never becomes orphaned,
+/// and serves privileged requests until Shutdown or disconnect.
+#[cfg(target_os = "macos")]
+pub fn run_elevated_worker(socket_path: &str, token: &str, parent_pid: u32) -> CoreResult<()> {
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    if parent_pid > 1 {
+        let sock_cleanup = socket_path.to_string();
+        std::thread::spawn(move || {
+            watch_parent_exit_macos(parent_pid);
+            let _ = std::fs::remove_file(&sock_cleanup);
+            std::process::exit(0);
+        });
+    }
+
+    // Retry briefly while parent listener finishes binding the Unix socket.
+    let mut stream = None;
+    for _ in 0..40 {
+        match UnixStream::connect(socket_path) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+
+    let mut stream = stream.ok_or_else(|| {
+        CoreError::Ipc(format!("Failed to connect to Unix socket {}", socket_path))
+    })?;
+
+    // Send initial authentication token so parent confirms identity.
+    let auth_bytes = serde_json::to_vec(&WorkerRequest::Auth {
+        token: token.to_string(),
+    })?;
+    write_frame(&mut stream, &auth_bytes)?;
+
+    // Wait for auth ack.
+    let ack_raw = read_frame(&mut stream)?;
+    let ack: WorkerResponse = serde_json::from_slice(&ack_raw)?;
+    if matches!(ack, WorkerResponse::Err(_)) {
+        return Err(CoreError::Ipc("Worker authentication rejected".to_string()));
+    }
+
+    // Main RPC loop.
+    while let Ok(req_bytes) = read_frame(&mut stream) {
+        let req: WorkerRequest = match serde_json::from_slice(&req_bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_resp = serde_json::to_vec(&WorkerResponse::Err(e.to_string()))?;
+                let _ = write_frame(&mut stream, &err_resp);
+                continue;
+            }
+        };
+
+        let is_shutdown = matches!(req, WorkerRequest::Shutdown);
+        let resp = dispatch_worker_request(req);
+        let resp_bytes = serde_json::to_vec(&resp)?;
+        if write_frame(&mut stream, &resp_bytes).is_err() {
+            break;
+        }
+        if is_shutdown {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn watch_parent_exit_macos(parent_pid: u32) {
+    use std::time::Duration;
+
+    let pid = parent_pid as libc::pid_t;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn run_elevated_worker(_pipe_name: &str, _token: &str, _parent_pid: u32) -> CoreResult<()> {
     Ok(())
 }
@@ -301,5 +458,82 @@ mod tests {
 
         let resp = dispatch_worker_request(WorkerRequest::Ping);
         assert!(matches!(resp, WorkerResponse::Ok(_)));
+    }
+
+    #[test]
+    fn test_dispatch_clean_dev_caches_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("stale_target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("artifact.o"), b"12345").unwrap();
+
+        let req = WorkerRequest::CleanDevCaches {
+            targets: vec![DevCacheCleanTarget {
+                id: "cache-1".to_string(),
+                path: target_dir.to_string_lossy().to_string(),
+                size_bytes: 5,
+                requires_elevation: false,
+            }],
+            options: DevCacheCleanOptions {
+                use_recycle_bin: false,
+            },
+        };
+        let resp = dispatch_worker_request(req);
+        match resp {
+            WorkerResponse::Ok(val) => {
+                let report: DevCacheCleanReport = serde_json::from_value(val).unwrap();
+                assert_eq!(report.succeeded, 1);
+                assert_eq!(report.failed, 0);
+                assert_eq!(report.freed_bytes, 5);
+                assert!(!target_dir.exists());
+            }
+            WorkerResponse::Err(e) => panic!("unexpected error: {}", e),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_unix_socket_worker_roundtrip() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("worker.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let sock_str = sock_path.to_string_lossy().to_string();
+        let token = "test-session-token-1234";
+
+        let worker_sock = sock_str.clone();
+        let worker_token = token.to_string();
+        let handle = std::thread::spawn(move || {
+            run_elevated_worker(&worker_sock, &worker_token, 0).unwrap();
+        });
+
+        let (mut server_stream, _) = listener.accept().unwrap();
+
+        // Receive and verify Auth request.
+        let auth_raw = read_frame(&mut server_stream).unwrap();
+        let auth_req: WorkerRequest = serde_json::from_slice(&auth_raw).unwrap();
+        match auth_req {
+            WorkerRequest::Auth { token: got } => assert_eq!(got, token),
+            other => panic!("expected Auth, got {:?}", other),
+        }
+        let ack = serde_json::to_vec(&WorkerResponse::Ok(serde_json::json!({"ok": true}))).unwrap();
+        write_frame(&mut server_stream, &ack).unwrap();
+
+        // Send Ping and verify response.
+        let ping = serde_json::to_vec(&WorkerRequest::Ping).unwrap();
+        write_frame(&mut server_stream, &ping).unwrap();
+        let pong_raw = read_frame(&mut server_stream).unwrap();
+        let pong: WorkerResponse = serde_json::from_slice(&pong_raw).unwrap();
+        assert!(matches!(pong, WorkerResponse::Ok(_)));
+
+        // Send Shutdown and verify worker exits cleanly.
+        let shutdown = serde_json::to_vec(&WorkerRequest::Shutdown).unwrap();
+        write_frame(&mut server_stream, &shutdown).unwrap();
+        let bye_raw = read_frame(&mut server_stream).unwrap();
+        let bye: WorkerResponse = serde_json::from_slice(&bye_raw).unwrap();
+        assert!(matches!(bye, WorkerResponse::Ok(_)));
+
+        handle.join().unwrap();
     }
 }

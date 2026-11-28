@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 const MAX_PENDING_EVENTS: usize = 16_384;
 const MAX_CAPTURED_FILES: usize = 32_768;
 const MAX_CAPTURED_REG_ITEMS: usize = 16_384;
+#[cfg(windows)]
 const MAX_KEY_OBJECT_CACHE: usize = 32_768;
 
 #[derive(Debug, Clone)]
@@ -50,6 +51,7 @@ struct EtwSessionState {
     /// Pre-bind event buffer (captures events in the brief window before `bind_root_pid` arrives).
     pending_events: Vec<PendingEvent>,
     /// Kernel `KeyObject` handle -> normalized registry key path cache for resolving relative keys/values.
+    #[cfg(windows)]
     reg_key_objects: HashMap<u64, String>,
     /// Captured DOS filesystem paths (both files and directories; filtered by existence on finish).
     captured_paths: HashSet<String>,
@@ -61,6 +63,7 @@ struct EtwSessionState {
 }
 
 impl EtwSessionState {
+    #[cfg(any(windows, test))]
     fn new(session_id: String, track_msi_service: bool) -> Self {
         Self {
             session_id,
@@ -71,6 +74,7 @@ impl EtwSessionState {
             tracked_pids: HashSet::new(),
             parent_map: HashMap::new(),
             pending_events: Vec::with_capacity(256),
+            #[cfg(windows)]
             reg_key_objects: HashMap::with_capacity(1024),
             captured_paths: HashSet::new(),
             captured_reg_keys: HashSet::new(),
@@ -956,6 +960,7 @@ pub fn convert_nt_device_path_to_dos(
     None
 }
 
+#[cfg(windows)]
 fn join_registry_path(base: &str, rel: &str) -> String {
     let r = rel.trim_start_matches('\\');
     if r.is_empty() {

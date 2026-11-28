@@ -58,6 +58,29 @@ pub fn uwp_package_data_dir(package_family_name: &str) -> Option<PathBuf> {
     }
 }
 
+/// Resolve `~/Library/Containers/<bundle_id>` for a macOS sandboxed or App Store app.
+#[cfg(target_os = "macos")]
+pub fn macos_app_container_dir(bundle_id: &str) -> Option<PathBuf> {
+    let bid = bundle_id.trim();
+    if bid.is_empty() || bid.contains('/') || bid.contains("..") {
+        return None;
+    }
+    let home = std::env::var("HOME").ok()?;
+    let trimmed_home = home.trim();
+    if trimmed_home.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed_home)
+        .join("Library")
+        .join("Containers")
+        .join(bid);
+    if p.is_dir() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
 fn dir_mtime_secs(path: &Path) -> u64 {
     fs::metadata(path)
         .and_then(|m| m.modified())
@@ -75,6 +98,14 @@ fn app_primary_mtime(app: &InstalledApp) -> u64 {
     if app.kind == AppKind::StoreApp {
         if let Some(data_dir) = uwp_package_data_dir(&app.package_family_name) {
             best = best.max(dir_mtime_secs(&data_dir));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !app.bundle_id.trim().is_empty() {
+            if let Some(container_dir) = macos_app_container_dir(&app.bundle_id) {
+                best = best.max(dir_mtime_secs(&container_dir));
+            }
         }
     }
     best
@@ -143,7 +174,12 @@ pub fn measure_app_size_kb(app: &InstalledApp) -> Option<(u64, u64)> {
 
     if !app.install_location.trim().is_empty() {
         let dir = Path::new(&app.install_location);
-        let allowed = if app.kind == AppKind::StoreApp {
+        let is_macos_bundle = dir
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("app"))
+            .unwrap_or(false);
+        let allowed = if app.kind == AppKind::StoreApp || is_macos_bundle {
             dir.is_dir()
         } else {
             dir.is_dir() && !is_protected_path(dir)
@@ -163,6 +199,23 @@ pub fn measure_app_size_kb(app: &InstalledApp) -> Option<(u64, u64)> {
             if bytes > 0 {
                 total_bytes = total_bytes.saturating_add(bytes);
                 measured_any = true;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if !app.bundle_id.trim().is_empty() {
+            if let Some(container_dir) = macos_app_container_dir(&app.bundle_id) {
+                let bytes = measure_dir_bytes_safe(
+                    &container_dir,
+                    MAX_FILES_PER_APP / 2,
+                    BUDGET_MS_PER_APP / 2,
+                );
+                if bytes > 0 {
+                    total_bytes = total_bytes.saturating_add(bytes);
+                    measured_any = true;
+                }
             }
         }
     }
@@ -314,6 +367,8 @@ mod tests {
             tracked_trace_id: None,
             package_manager: PackageManagerKind::None,
             size_measured: false,
+            bundle_id: String::new(),
+            cask_token: String::new(),
         }];
 
         let mut streamed = HashMap::new();

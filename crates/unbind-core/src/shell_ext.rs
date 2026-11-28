@@ -1,14 +1,23 @@
-use crate::models::{CoreError, CoreResult, ShellIntegrationStatus};
+use crate::models::{CoreResult, ShellIntegrationStatus};
 use std::path::Path;
+#[cfg(windows)]
+use crate::models::CoreError;
+#[cfg(windows)]
 use winreg::enums::*;
+#[cfg(windows)]
 use winreg::RegKey;
 
+#[cfg(windows)]
 const FORCE_FILE_KEY: &str = "Software\\Classes\\*\\shell\\UnbindForceRemove";
+#[cfg(windows)]
 const FORCE_DIR_KEY: &str = "Software\\Classes\\Directory\\shell\\UnbindForceRemove";
+#[cfg(windows)]
 const TRACK_EXE_KEY: &str = "Software\\Classes\\exefile\\shell\\UnbindTrackInstall";
+#[cfg(windows)]
 const TRACK_MSI_KEY: &str = "Software\\Classes\\Msi.Package\\shell\\UnbindTrackInstall";
 
 /// Inspect current HKCU Explorer context menu registration state (requires zero UAC).
+#[cfg(windows)]
 pub fn get_shell_integration_status() -> ShellIntegrationStatus {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let force_file = hkcu.open_subkey_with_flags(FORCE_FILE_KEY, KEY_READ).is_ok();
@@ -31,8 +40,18 @@ pub fn get_shell_integration_status() -> ShellIntegrationStatus {
     }
 }
 
+#[cfg(not(windows))]
+pub fn get_shell_integration_status() -> ShellIntegrationStatus {
+    ShellIntegrationStatus {
+        force_remove_enabled: false,
+        track_install_enabled: false,
+        registered_exe: String::new(),
+    }
+}
+
 /// Enable or disable HKCU Windows Explorer right-click menu entries for Unbind.
 /// Writes strictly under `HKCU\Software\Classes`, requiring no Administrator elevation.
+#[cfg(windows)]
 pub fn set_shell_integration(
     force_remove: bool,
     track_install: bool,
@@ -43,10 +62,20 @@ pub fn set_shell_integration(
     Ok(get_shell_integration_status())
 }
 
+#[cfg(not(windows))]
+pub fn set_shell_integration(
+    _force_remove: bool,
+    _track_install: bool,
+    _locale: &str,
+) -> CoreResult<ShellIntegrationStatus> {
+    Ok(get_shell_integration_status())
+}
+
 pub fn format_shell_command(exe_path: &Path, flag: &str) -> String {
     format!("\"{}\" {} \"%1\"", exe_path.display(), flag)
 }
 
+#[cfg(windows)]
 fn set_shell_integration_with_exe(
     exe_path: &Path,
     force_remove: bool,
@@ -90,6 +119,7 @@ fn set_shell_integration_with_exe(
     Ok(())
 }
 
+#[cfg(windows)]
 fn register_verb(
     hkcu: &RegKey,
     verb_subkey: &str,
@@ -115,6 +145,20 @@ mod tests {
         assert_eq!(cmd, "\"C:\\Tools\\unbind.exe\" --force-remove \"%1\"");
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn test_non_windows_shell_integration_noop() {
+        let status = get_shell_integration_status();
+        assert!(!status.force_remove_enabled);
+        assert!(!status.track_install_enabled);
+        assert!(status.registered_exe.is_empty());
+
+        let updated = set_shell_integration(true, true, "en").unwrap();
+        assert!(!updated.force_remove_enabled);
+        assert!(!updated.track_install_enabled);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn test_register_verb_sandbox() {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);

@@ -4,8 +4,47 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 const PORTABLE_MARKER: &str = "portable.json";
 const SETTINGS_FILE: &str = "settings.json";
+
+#[cfg(windows)]
+fn default_standard_data_dir() -> PathBuf {
+    let local_app_data = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    local_app_data.join("Unbind")
+}
+
+#[cfg(target_os = "macos")]
+fn default_standard_data_dir() -> PathBuf {
+    let home = std::env::var("HOME")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/Users/Shared"));
+    home.join("Library")
+        .join("Application Support")
+        .join("Unbind")
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn default_standard_data_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("unbind");
+        }
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    home.join(".local").join("share").join("unbind")
+}
 
 #[derive(Debug, Clone)]
 pub struct AppStorage {
@@ -14,28 +53,30 @@ pub struct AppStorage {
 }
 
 impl AppStorage {
-    /// Detect portable mode: if `portable.json` sits next to the running executable,
-    /// store all settings, backups, traces, and logs inside `<exe_dir>/unbind-data`.
-    /// Otherwise use `%LOCALAPPDATA%\Unbind`.
+    /// Detect storage directory for the current platform:
+    /// - Windows: if `portable.json` sits next to the running executable, use `<exe_dir>/unbind-data`;
+    ///   otherwise use `%LOCALAPPDATA%\Unbind`.
+    /// - macOS: always use `$HOME/Library/Application Support/Unbind` with `portable_mode = false`
+    ///   so the signed `.app` bundle is never mutated.
     pub fn detect() -> Self {
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                let marker = exe_dir.join(PORTABLE_MARKER);
-                if marker.exists() {
-                    let data_dir = exe_dir.join("unbind-data");
-                    let _ = Self::ensure_dirs(&data_dir);
-                    return Self {
-                        portable_mode: true,
-                        data_dir,
-                    };
+        #[cfg(windows)]
+        {
+            if let Ok(exe_path) = std::env::current_exe() {
+                if let Some(exe_dir) = exe_path.parent() {
+                    let marker = exe_dir.join(PORTABLE_MARKER);
+                    if marker.exists() {
+                        let data_dir = exe_dir.join("unbind-data");
+                        let _ = Self::ensure_dirs(&data_dir);
+                        return Self {
+                            portable_mode: true,
+                            data_dir,
+                        };
+                    }
                 }
             }
         }
 
-        let local_app_data = std::env::var("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir());
-        let data_dir = local_app_data.join("Unbind");
+        let data_dir = default_standard_data_dir();
         let _ = Self::ensure_dirs(&data_dir);
         Self {
             portable_mode: false,
@@ -44,9 +85,16 @@ impl AppStorage {
     }
 
     pub fn for_dir(data_dir: PathBuf, portable_mode: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        let effective_portable = {
+            let _ = portable_mode;
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let effective_portable = portable_mode;
         let _ = Self::ensure_dirs(&data_dir);
         Self {
-            portable_mode,
+            portable_mode: effective_portable,
             data_dir,
         }
     }
@@ -97,33 +145,40 @@ impl AppStorage {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> CoreResult<AppSettings> {
-        // Toggle portable.json marker next to executable when requested.
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                let marker = exe_dir.join(PORTABLE_MARKER);
-                if settings.portable_mode && !marker.exists() {
-                    let _ = fs::write(&marker, "{\"portable\":true}\n");
-                } else if !settings.portable_mode && marker.exists() {
-                    let _ = fs::remove_file(&marker);
-                }
-            }
-        }
-
-        let target_storage = if settings.portable_mode {
+        #[cfg(windows)]
+        let target_storage = {
+            // Toggle portable.json marker next to executable when requested.
             if let Ok(exe_path) = std::env::current_exe() {
                 if let Some(exe_dir) = exe_path.parent() {
-                    Self::for_dir(exe_dir.join("unbind-data"), true)
+                    let marker = exe_dir.join(PORTABLE_MARKER);
+                    if settings.portable_mode && !marker.exists() {
+                        let _ = fs::write(&marker, "{\"portable\":true}\n");
+                    } else if !settings.portable_mode && marker.exists() {
+                        let _ = fs::remove_file(&marker);
+                    }
+                }
+            }
+
+            if settings.portable_mode {
+                if let Ok(exe_path) = std::env::current_exe() {
+                    if let Some(exe_dir) = exe_path.parent() {
+                        Self::for_dir(exe_dir.join("unbind-data"), true)
+                    } else {
+                        self.clone()
+                    }
                 } else {
                     self.clone()
                 }
             } else {
-                self.clone()
+                Self::for_dir(default_standard_data_dir(), false)
             }
-        } else {
-            let local_app_data = std::env::var("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| std::env::temp_dir());
-            Self::for_dir(local_app_data.join("Unbind"), false)
+        };
+
+        #[cfg(not(windows))]
+        let target_storage = {
+            // Never write portable.json inside a macOS .app bundle; always persist inside
+            // this storage directory with portable_mode forced off.
+            Self::for_dir(self.data_dir.clone(), false)
         };
 
         let mut normalized = settings.clone();
@@ -184,7 +239,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let storage = AppStorage::for_dir(dir.path().to_path_buf(), true);
         let default_settings = storage.load_settings();
+        #[cfg(windows)]
         assert!(default_settings.portable_mode);
+        #[cfg(target_os = "macos")]
+        assert!(!default_settings.portable_mode);
         assert!(default_settings.use_recycle_bin);
 
         storage
@@ -194,5 +252,29 @@ mod tests {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].target, "TestApp");
         assert!(logs[0].success);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_storage_forces_non_portable_and_persists_workspace_roots() {
+        let dir = tempdir().unwrap();
+        let storage = AppStorage::for_dir(dir.path().to_path_buf(), true);
+        assert!(!storage.portable_mode);
+
+        let mut settings = storage.load_settings();
+        settings.portable_mode = true;
+        settings.dev_workspace_roots = vec!["/Users/test/Projects".to_string()];
+        let saved = storage.save_settings(&settings).unwrap();
+        assert!(!saved.portable_mode);
+        assert_eq!(saved.dev_workspace_roots, vec!["/Users/test/Projects"]);
+
+        let reloaded = storage.load_settings();
+        assert!(!reloaded.portable_mode);
+        assert_eq!(reloaded.dev_workspace_roots, vec!["/Users/test/Projects"]);
+
+        let detected = default_standard_data_dir();
+        assert!(detected
+            .to_string_lossy()
+            .ends_with("Library/Application Support/Unbind"));
     }
 }

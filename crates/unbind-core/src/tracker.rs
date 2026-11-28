@@ -2,9 +2,10 @@ use crate::models::{
     ActiveTrackSession, ConfidenceLevel, CoreError, CoreResult, EtwCaptureResult, InstallTrace,
     LeftoverItem, LeftoverKind, TrackMode, TrackedRegValue,
 };
-use crate::safety::{
-    is_protected_path, is_protected_registry_key, open_predef_hive, split_registry_path,
-};
+#[cfg(windows)]
+use crate::safety::open_predef_hive;
+use crate::safety::{is_protected_path, is_protected_registry_key, split_registry_path};
+#[cfg(windows)]
 use crate::startup::enumerate_third_party_scheduled_tasks;
 use crate::uninstaller::leftover::{compute_dir_size_bounded, path_likely_needs_elevation};
 use chrono::Utc;
@@ -14,7 +15,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+#[cfg(windows)]
 use winreg::enums::*;
+#[cfg(windows)]
 use winreg::RegKey;
 
 #[derive(Debug, Clone)]
@@ -276,6 +279,7 @@ pub fn compute_trace_diff_fused(
         .cloned()
         .collect();
 
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut reg_key_candidates: HashSet<String> = after
         .reg_keys
         .difference(&before.reg_keys)
@@ -288,6 +292,7 @@ pub fn compute_trace_diff_fused(
         .cloned()
         .collect();
 
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut reg_val_candidates: HashSet<TrackedRegValue> = after
         .reg_values
         .difference(&before.reg_values)
@@ -319,30 +324,33 @@ pub fn compute_trace_diff_fused(
                 file_candidates.insert(f.clone());
             }
         }
-        for k in &cap.added_registry_keys {
-            if !before.reg_keys.contains(k) && !is_tracker_noise_reg(k) {
-                if let Some((hive, sub)) = split_registry_path(k) {
-                    if !is_protected_registry_key(&hive, &sub)
-                        && open_predef_hive(&hive)
-                            .and_then(|root| {
-                                root.open_subkey_with_flags(&sub, KEY_READ)
-                                    .map_err(CoreError::Io)
-                            })
-                            .is_ok()
-                    {
-                        reg_key_candidates.insert(k.clone());
+        #[cfg(windows)]
+        {
+            for k in &cap.added_registry_keys {
+                if !before.reg_keys.contains(k) && !is_tracker_noise_reg(k) {
+                    if let Some((hive, sub)) = split_registry_path(k) {
+                        if !is_protected_registry_key(&hive, &sub)
+                            && open_predef_hive(&hive)
+                                .and_then(|root| {
+                                    root.open_subkey_with_flags(&sub, KEY_READ)
+                                        .map_err(CoreError::Io)
+                                })
+                                .is_ok()
+                        {
+                            reg_key_candidates.insert(k.clone());
+                        }
                     }
                 }
             }
-        }
-        for rv in &cap.added_registry_values {
-            if !before.reg_values.contains(rv) && !is_tracker_noise_reg(&rv.key_path) {
-                if let Some((hive, sub)) = split_registry_path(&rv.key_path) {
-                    if !is_protected_registry_key(&hive, &sub) {
-                        if let Ok(root) = open_predef_hive(&hive) {
-                            if let Ok(k) = root.open_subkey_with_flags(&sub, KEY_READ) {
-                                if k.get_raw_value(&rv.value_name).is_ok() {
-                                    reg_val_candidates.insert(rv.clone());
+            for rv in &cap.added_registry_values {
+                if !before.reg_values.contains(rv) && !is_tracker_noise_reg(&rv.key_path) {
+                    if let Some((hive, sub)) = split_registry_path(&rv.key_path) {
+                        if !is_protected_registry_key(&hive, &sub) {
+                            if let Ok(root) = open_predef_hive(&hive) {
+                                if let Ok(k) = root.open_subkey_with_flags(&sub, KEY_READ) {
+                                    if k.get_raw_value(&rv.value_name).is_ok() {
+                                        reg_val_candidates.insert(rv.clone());
+                                    }
                                 }
                             }
                         }
@@ -358,9 +366,10 @@ pub fn compute_trace_diff_fused(
     let mut added_dirs: Vec<String> = Vec::new();
     for dir in raw_dirs {
         let lower = dir.to_lowercase();
-        let covered = added_dirs
-            .iter()
-            .any(|parent| lower.starts_with(&format!("{}\\", parent.to_lowercase())));
+        let covered = added_dirs.iter().any(|parent| {
+            let p_low = parent.to_lowercase();
+            lower.starts_with(&format!("{}\\", p_low)) || lower.starts_with(&format!("{}/", p_low))
+        });
         if !covered {
             added_dirs.push(dir);
         }
@@ -370,9 +379,11 @@ pub fn compute_trace_diff_fused(
         .into_iter()
         .filter(|f| {
             let lower = f.to_lowercase();
-            !added_dirs
-                .iter()
-                .any(|parent| lower.starts_with(&format!("{}\\", parent.to_lowercase())))
+            !added_dirs.iter().any(|parent| {
+                let p_low = parent.to_lowercase();
+                lower.starts_with(&format!("{}\\", p_low))
+                    || lower.starts_with(&format!("{}/", p_low))
+            })
         })
         .collect();
     added_files.sort();
@@ -450,8 +461,9 @@ pub fn compute_trace_diff_fused(
     }
 }
 
-/// Capture a fast bounded snapshot across key Windows installation directories, custom watched
-/// roots, registry trees, services, and scheduled tasks.
+/// Capture a fast bounded snapshot across key installation directories, custom watched roots,
+/// and platform metadata (Windows registry/services/tasks or macOS Applications/Library trees).
+#[cfg(windows)]
 pub fn capture_system_snapshot(extra_roots: &[String]) -> SystemSnapshot {
     let (((dirs, files), (reg_keys, reg_values)), (services, scheduled_tasks)) = rayon::join(
         || rayon::join(|| snapshot_filesystem(extra_roots), snapshot_registry),
@@ -467,6 +479,144 @@ pub fn capture_system_snapshot(extra_roots: &[String]) -> SystemSnapshot {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn capture_system_snapshot(extra_roots: &[String]) -> SystemSnapshot {
+    capture_macos_snapshot(extra_roots)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn capture_system_snapshot(_extra_roots: &[String]) -> SystemSnapshot {
+    SystemSnapshot {
+        dirs: HashSet::new(),
+        files: HashSet::new(),
+        reg_keys: HashSet::new(),
+        reg_values: HashSet::new(),
+        services: HashSet::new(),
+        scheduled_tasks: HashSet::new(),
+    }
+}
+
+/// Capture a fast parallel macOS filesystem snapshot covering `/Applications`, `~/Applications`,
+/// `~/Library/*`, `/Library/*`, and user-selected `extra_roots` (never descending inside `*.app`
+/// bundles or touching TCC user document folders).
+#[cfg(target_os = "macos")]
+pub fn capture_macos_snapshot(extra_roots: &[String]) -> SystemSnapshot {
+    let mut roots: Vec<(PathBuf, usize)> = vec![(PathBuf::from("/Applications"), 2)];
+
+    if let Ok(home) = std::env::var("HOME") {
+        let base = PathBuf::from(home.trim());
+        let user_apps = base.join("Applications");
+        if user_apps.is_dir() {
+            roots.push((user_apps, 2));
+        }
+        let user_lib = base.join("Library");
+        for (sub, depth) in [
+            ("Application Support", 2usize),
+            ("Preferences", 1usize),
+            ("Preferences/ByHost", 1usize),
+            ("Caches", 1usize),
+            ("LaunchAgents", 1usize),
+            ("Containers", 1usize),
+            ("Group Containers", 1usize),
+            ("Application Scripts", 1usize),
+            ("Saved Application State", 1usize),
+        ] {
+            let p = user_lib.join(sub);
+            if p.is_dir() {
+                roots.push((p, depth));
+            }
+        }
+    }
+
+    let sys_lib = PathBuf::from("/Library");
+    for (sub, depth) in [
+        ("Application Support", 2usize),
+        ("Preferences", 1usize),
+        ("LaunchAgents", 1usize),
+        ("LaunchDaemons", 1usize),
+        ("PrivilegedHelperTools", 1usize),
+    ] {
+        let p = sys_lib.join(sub);
+        if p.is_dir() {
+            roots.push((p, depth));
+        }
+    }
+
+    for custom in extra_roots {
+        let p = PathBuf::from(custom);
+        if p.is_dir() && !is_protected_path(&p) {
+            roots.push((p, 2));
+        }
+    }
+
+    let partial: Vec<(Vec<String>, Vec<String>)> = roots
+        .par_iter()
+        .map(|(root, max_depth)| snapshot_macos_root_bounded(root, *max_depth))
+        .collect();
+
+    let mut dirs = HashSet::new();
+    let mut files = HashSet::new();
+    for (d, f) in partial {
+        dirs.extend(d);
+        files.extend(f);
+    }
+
+    SystemSnapshot {
+        dirs,
+        files,
+        reg_keys: HashSet::new(),
+        reg_values: HashSet::new(),
+        services: HashSet::new(),
+        scheduled_tasks: HashSet::new(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_macos_root_bounded(root: &Path, max_depth: usize) -> (Vec<String>, Vec<String>) {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+
+    while let Some((cur, depth)) = stack.pop() {
+        if depth >= max_depth {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let norm = crate::safety::normalize_fs_path(&path);
+            if ft.is_dir() {
+                dirs.push(norm);
+                // Never recurse inside `.app` or `.savedState` bundles during snapshots.
+                let lower = name.to_ascii_lowercase();
+                if depth + 1 < max_depth
+                    && !lower.ends_with(".app")
+                    && !lower.ends_with(".savedstate")
+                    && !lower.ends_with(".framework")
+                {
+                    stack.push((path, depth + 1));
+                }
+            } else {
+                files.push(norm);
+            }
+        }
+    }
+
+    (dirs, files)
+}
+
+#[cfg(windows)]
 fn snapshot_filesystem(extra_roots: &[String]) -> (HashSet<String>, HashSet<String>) {
     let mut roots: Vec<(PathBuf, usize)> = Vec::new();
     for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA"] {
@@ -542,6 +692,7 @@ fn snapshot_filesystem(extra_roots: &[String]) -> (HashSet<String>, HashSet<Stri
     (dirs, files)
 }
 
+#[cfg(windows)]
 fn snapshot_registry() -> (HashSet<String>, HashSet<TrackedRegValue>) {
     let mut keys = HashSet::new();
     let mut values = HashSet::new();
@@ -613,6 +764,7 @@ fn snapshot_registry() -> (HashSet<String>, HashSet<TrackedRegValue>) {
     (keys, values)
 }
 
+#[cfg(windows)]
 fn snapshot_services() -> HashSet<String> {
     let mut set = HashSet::new();
     let base_sub = "SYSTEM\\CurrentControlSet\\Services";
@@ -625,6 +777,7 @@ fn snapshot_services() -> HashSet<String> {
     set
 }
 
+#[cfg(windows)]
 fn snapshot_scheduled_tasks() -> HashSet<String> {
     enumerate_third_party_scheduled_tasks()
         .into_iter()
@@ -632,6 +785,7 @@ fn snapshot_scheduled_tasks() -> HashSet<String> {
         .collect()
 }
 
+#[cfg(windows)]
 fn walk_reg_depth(
     key: &RegKey,
     hive: &str,
@@ -666,6 +820,11 @@ fn is_tracker_noise_path(path: &str) -> bool {
         || lower.contains("\\microsoft\\edge\\user data")
         || lower.contains("\\google\\chrome\\user data")
         || lower.contains("\\windows\\caches")
+        || lower.contains("com.unbind.desktop")
+        || lower.contains("/application support/unbind")
+        || lower.contains("/caches/com.apple.")
+        || lower.ends_with("/.ds_store")
+        || lower.contains("/private/var/folders/")
 }
 
 fn is_tracker_noise_reg(path: &str) -> bool {
@@ -679,6 +838,8 @@ struct WatchedProcess {
     pid: u32,
     #[cfg(windows)]
     raw_handle: usize,
+    #[cfg(target_os = "macos")]
+    child: std::process::Child,
 }
 
 impl WatchedProcess {
@@ -703,7 +864,12 @@ impl WatchedProcess {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    fn wait_and_close(mut self) -> Option<i32> {
+        self.child.wait().ok().and_then(|s| s.code())
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     fn wait_and_close(self) -> Option<i32> {
         let _ = self.pid;
         Some(0)
@@ -755,7 +921,30 @@ fn launch_installer_monitored(path: &Path) -> CoreResult<Option<WatchedProcess>>
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn launch_installer_monitored(path: &Path) -> CoreResult<Option<WatchedProcess>> {
+    if !path.exists() {
+        return Err(CoreError::NotFound(format!(
+            "Installer not found: {}",
+            path.display()
+        )));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    if ext == "pkg" || ext == "app" {
+        cmd.arg("-W");
+    }
+    cmd.arg(path);
+    let child = cmd.spawn()?;
+    let pid = child.id();
+    Ok(Some(WatchedProcess { pid, child }))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn launch_installer_monitored(_path: &Path) -> CoreResult<Option<WatchedProcess>> {
     Ok(None)
 }
@@ -869,9 +1058,13 @@ pub fn trace_to_leftover_items(trace: &InstallTrace) -> Vec<LeftoverItem> {
     for file in &trace.added_files {
         let p = Path::new(file);
         if p.exists() && p.is_file() && !is_protected_path(p) {
+            #[cfg(target_os = "macos")]
+            let kind = crate::uninstaller::macos_leftover::classify_macos_file_kind(p);
+            #[cfg(not(target_os = "macos"))]
+            let kind = LeftoverKind::File;
             items.push(LeftoverItem {
                 id: Uuid::new_v4().to_string(),
-                kind: LeftoverKind::File,
+                kind,
                 path: file.clone(),
                 value_name: None,
                 size_bytes: fs::metadata(p).map(|m| m.len()).unwrap_or(0),
@@ -884,87 +1077,92 @@ pub fn trace_to_leftover_items(trace: &InstallTrace) -> Vec<LeftoverItem> {
             });
         }
     }
-    for reg_key in &trace.added_registry_keys {
-        if let Some((hive, sub)) = split_registry_path(reg_key) {
-            if !is_protected_registry_key(&hive, &sub) {
+    #[cfg(windows)]
+    {
+        for reg_key in &trace.added_registry_keys {
+            if let Some((hive, sub)) = split_registry_path(reg_key) {
+                if !is_protected_registry_key(&hive, &sub) {
+                    if let Ok(root) = open_predef_hive(&hive) {
+                        if root.open_subkey_with_flags(&sub, KEY_READ).is_ok() {
+                            items.push(LeftoverItem {
+                                id: Uuid::new_v4().to_string(),
+                                kind: LeftoverKind::RegistryKey,
+                                path: reg_key.clone(),
+                                value_name: None,
+                                size_bytes: 0,
+                                confidence: ConfidenceLevel::High,
+                                reason: "Registry key added during tracked installation"
+                                    .to_string(),
+                                reason_code: "tracked_install".to_string(),
+                                reason_param: None,
+                                selected_by_default: true,
+                                requires_elevation: hive.eq_ignore_ascii_case("HKLM"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for rv in &trace.added_registry_values {
+            if let Some((hive, sub)) = split_registry_path(&rv.key_path) {
+                if let Ok(root) = open_predef_hive(&hive) {
+                    if let Ok(k) = root.open_subkey_with_flags(&sub, KEY_READ) {
+                        if k.get_raw_value(&rv.value_name).is_ok() {
+                            items.push(LeftoverItem {
+                                id: Uuid::new_v4().to_string(),
+                                kind: LeftoverKind::RegistryValue,
+                                path: rv.key_path.clone(),
+                                value_name: Some(rv.value_name.clone()),
+                                size_bytes: 0,
+                                confidence: ConfidenceLevel::High,
+                                reason: "Registry value added during tracked installation"
+                                    .to_string(),
+                                reason_code: "tracked_install".to_string(),
+                                reason_param: None,
+                                selected_by_default: true,
+                                requires_elevation: hive.eq_ignore_ascii_case("HKLM"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for svc in &trace.added_services {
+            if let Some((hive, sub)) = split_registry_path(svc) {
                 if let Ok(root) = open_predef_hive(&hive) {
                     if root.open_subkey_with_flags(&sub, KEY_READ).is_ok() {
                         items.push(LeftoverItem {
                             id: Uuid::new_v4().to_string(),
-                            kind: LeftoverKind::RegistryKey,
-                            path: reg_key.clone(),
+                            kind: LeftoverKind::Service,
+                            path: svc.clone(),
                             value_name: None,
                             size_bytes: 0,
                             confidence: ConfidenceLevel::High,
-                            reason: "Registry key added during tracked installation".to_string(),
-                            reason_code: "tracked_install".to_string(),
+                            reason: "Service added during tracked installation".to_string(),
+                            reason_code: "tracked_service".to_string(),
                             reason_param: None,
                             selected_by_default: true,
-                            requires_elevation: hive.eq_ignore_ascii_case("HKLM"),
+                            requires_elevation: true,
                         });
                     }
                 }
             }
         }
-    }
-    for rv in &trace.added_registry_values {
-        if let Some((hive, sub)) = split_registry_path(&rv.key_path) {
-            if let Ok(root) = open_predef_hive(&hive) {
-                if let Ok(k) = root.open_subkey_with_flags(&sub, KEY_READ) {
-                    if k.get_raw_value(&rv.value_name).is_ok() {
-                        items.push(LeftoverItem {
-                            id: Uuid::new_v4().to_string(),
-                            kind: LeftoverKind::RegistryValue,
-                            path: rv.key_path.clone(),
-                            value_name: Some(rv.value_name.clone()),
-                            size_bytes: 0,
-                            confidence: ConfidenceLevel::High,
-                            reason: "Registry value added during tracked installation".to_string(),
-                            reason_code: "tracked_install".to_string(),
-                            reason_param: None,
-                            selected_by_default: true,
-                            requires_elevation: hive.eq_ignore_ascii_case("HKLM"),
-                        });
-                    }
-                }
-            }
+        for task in &trace.added_scheduled_tasks {
+            items.push(LeftoverItem {
+                id: Uuid::new_v4().to_string(),
+                kind: LeftoverKind::ScheduledTask,
+                path: task.clone(),
+                value_name: None,
+                size_bytes: 0,
+                confidence: ConfidenceLevel::High,
+                reason: "Scheduled task added during tracked installation".to_string(),
+                reason_code: "tracked_task".to_string(),
+                reason_param: None,
+                selected_by_default: true,
+                requires_elevation: true,
+            });
         }
-    }
-    for svc in &trace.added_services {
-        if let Some((hive, sub)) = split_registry_path(svc) {
-            if let Ok(root) = open_predef_hive(&hive) {
-                if root.open_subkey_with_flags(&sub, KEY_READ).is_ok() {
-                    items.push(LeftoverItem {
-                        id: Uuid::new_v4().to_string(),
-                        kind: LeftoverKind::Service,
-                        path: svc.clone(),
-                        value_name: None,
-                        size_bytes: 0,
-                        confidence: ConfidenceLevel::High,
-                        reason: "Service added during tracked installation".to_string(),
-                        reason_code: "tracked_service".to_string(),
-                        reason_param: None,
-                        selected_by_default: true,
-                        requires_elevation: true,
-                    });
-                }
-            }
-        }
-    }
-    for task in &trace.added_scheduled_tasks {
-        items.push(LeftoverItem {
-            id: Uuid::new_v4().to_string(),
-            kind: LeftoverKind::ScheduledTask,
-            path: task.clone(),
-            value_name: None,
-            size_bytes: 0,
-            confidence: ConfidenceLevel::High,
-            reason: "Scheduled task added during tracked installation".to_string(),
-            reason_code: "tracked_task".to_string(),
-            reason_param: None,
-            selected_by_default: true,
-            requires_elevation: true,
-        });
     }
     items
 }
@@ -974,6 +1172,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[cfg(windows)]
     #[test]
     fn test_trace_diff_persistence_and_import_export() {
         let dir = tempdir().unwrap();
@@ -1112,5 +1311,79 @@ mod tests {
             .added_files
             .iter()
             .any(|f| f.contains("self_deleted_setup.tmp")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_snapshot_diff_and_leftover_classification() {
+        let dir = tempdir().unwrap();
+        let app_dir = dir.path().join("TrackedMacApp.app");
+        let agent_dir = dir.path().join("LaunchAgents");
+        let daemon_dir = dir.path().join("LaunchDaemons");
+        let prefs_dir = dir.path().join("Preferences");
+        fs::create_dir_all(app_dir.join("Contents")).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&daemon_dir).unwrap();
+        fs::create_dir_all(&prefs_dir).unwrap();
+
+        let agent_plist = agent_dir.join("com.example.tracked.agent.plist");
+        let daemon_plist = daemon_dir.join("com.example.tracked.daemon.plist");
+        let pref_plist = prefs_dir.join("com.example.tracked.plist");
+        fs::write(&agent_plist, b"<plist/>").unwrap();
+        fs::write(&daemon_plist, b"<plist/>").unwrap();
+        fs::write(&pref_plist, b"<plist/>").unwrap();
+
+        let before = SystemSnapshot {
+            dirs: HashSet::new(),
+            files: HashSet::new(),
+            reg_keys: HashSet::new(),
+            reg_values: HashSet::new(),
+            services: HashSet::new(),
+            scheduled_tasks: HashSet::new(),
+        };
+        let after = SystemSnapshot {
+            dirs: HashSet::from([
+                app_dir.to_string_lossy().to_string(),
+                app_dir.join("Contents").to_string_lossy().to_string(),
+            ]),
+            files: HashSet::from([
+                agent_plist.to_string_lossy().to_string(),
+                daemon_plist.to_string_lossy().to_string(),
+                pref_plist.to_string_lossy().to_string(),
+            ]),
+            reg_keys: HashSet::new(),
+            reg_values: HashSet::new(),
+            services: HashSet::new(),
+            scheduled_tasks: HashSet::new(),
+        };
+
+        let meta = ActiveTrackSession {
+            session_id: "mac-s1".into(),
+            app_name: "TrackedMacApp".into(),
+            installer_path: "/tmp/TrackedMacApp.dmg".into(),
+            started_at: Utc::now().to_rfc3339(),
+            baseline_dir_count: 0,
+            baseline_file_count: 0,
+            baseline_reg_count: 0,
+            watched_roots: Vec::new(),
+            installer_pid: None,
+            installer_exited: false,
+            track_mode: TrackMode::HybridSnapshot,
+            etw_active: false,
+            tracked_pid_count: 0,
+            captured_file_count: 0,
+            captured_reg_count: 0,
+        };
+
+        let trace = compute_trace_diff(&meta, &before, &after);
+        // Nested Contents dir collapses into TrackedMacApp.app.
+        assert_eq!(trace.added_dirs.len(), 1);
+        assert_eq!(trace.added_files.len(), 3);
+
+        let leftovers = trace_to_leftover_items(&trace);
+        assert!(leftovers.iter().any(|i| i.kind == LeftoverKind::Directory));
+        assert!(leftovers.iter().any(|i| i.kind == LeftoverKind::LaunchAgent));
+        assert!(leftovers.iter().any(|i| i.kind == LeftoverKind::LaunchDaemon));
+        assert!(leftovers.iter().any(|i| i.kind == LeftoverKind::PreferencePlist));
     }
 }

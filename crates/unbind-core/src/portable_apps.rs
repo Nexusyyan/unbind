@@ -15,8 +15,10 @@ pub struct PeVersionInfo {
     pub file_version: String,
 }
 
-/// Scan user-configured portable software library roots (depth 1-2 app folders plus standalone
-/// single-file `.exe` utilities in the root), extracting PE version metadata and real sizes.
+/// Scan user-configured portable software library roots:
+/// - Windows: depth 1-2 app folders plus standalone single-file `.exe` utilities (with PE metadata).
+/// - macOS: depth 1-2 standalone `.app` bundles (reading `Info.plist` metadata).
+#[cfg(not(target_os = "macos"))]
 pub fn scan_portable_apps(roots: &[String]) -> Vec<PortableApp> {
     let mut valid_roots: Vec<PathBuf> = Vec::new();
     let mut seen_roots: HashSet<String> = HashSet::new();
@@ -83,6 +85,113 @@ pub fn scan_portable_apps(roots: &[String]) -> Vec<PortableApp> {
     apps
 }
 
+#[cfg(target_os = "macos")]
+pub fn scan_portable_apps(roots: &[String]) -> Vec<PortableApp> {
+    let mut valid_roots: Vec<PathBuf> = Vec::new();
+    let mut seen_roots: HashSet<String> = HashSet::new();
+
+    for raw in roots {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(normalize_fs_path(Path::new(trimmed)));
+        if !p.is_dir() || is_protected_path(&p) {
+            continue;
+        }
+        let norm = normalize_fs_path(&p).to_ascii_lowercase();
+        if seen_roots.insert(norm) {
+            valid_roots.push(p);
+        }
+    }
+
+    if valid_roots.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for root in &valid_roots {
+        collect_macos_portable_bundles(root, root, 2, &mut candidates);
+    }
+
+    let mut apps: Vec<PortableApp> = candidates
+        .into_par_iter()
+        .filter_map(|(root, bundle_path)| inspect_macos_portable_bundle(&root, &bundle_path))
+        .collect();
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    apps.retain(|a| seen_ids.insert(a.id.clone()));
+    apps.sort_by_key(|a| a.name.to_lowercase());
+    apps
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_portable_bundles(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') || fname.eq_ignore_ascii_case("unbind-data") {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        if fname.to_ascii_lowercase().ends_with(".app") {
+            if !is_protected_path(&path) {
+                out.push((root.to_path_buf(), path));
+            }
+            continue;
+        }
+        if depth > 1 && !ft.is_symlink() {
+            collect_macos_portable_bundles(root, &path, depth - 1, out);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_macos_portable_bundle(root: &Path, bundle_path: &Path) -> Option<PortableApp> {
+    let parsed = crate::discovery::macos::parse_app_bundle(
+        bundle_path,
+        crate::models::InstallScope::User,
+        false,
+        &std::collections::HashMap::new(),
+    )?;
+    let norm_bundle = normalize_fs_path(bundle_path);
+    let size_bytes = compute_dir_size_bounded(bundle_path, 6000);
+    let last_modified = read_modified_iso(bundle_path).unwrap_or(parsed.install_date);
+    let id = format!("portable:{}", norm_bundle);
+
+    Some(PortableApp {
+        id,
+        name: parsed.name,
+        publisher: parsed.publisher,
+        version: parsed.version,
+        exe_path: norm_bundle.clone(),
+        install_dir: norm_bundle,
+        root_dir: normalize_fs_path(root),
+        size_bytes,
+        last_modified,
+        is_single_file: false,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 fn inspect_portable_dir(root: &Path, dir: &Path) -> Option<PortableApp> {
     let folder_name = dir.file_name()?.to_string_lossy().trim().to_string();
     if folder_name.is_empty() {
@@ -112,6 +221,7 @@ fn inspect_portable_dir(root: &Path, dir: &Path) -> Option<PortableApp> {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn inspect_single_file_portable(root: &Path, exe_path: &Path) -> Option<PortableApp> {
     let stem = exe_path.file_stem()?.to_string_lossy().trim().to_string();
     if stem.is_empty() {
@@ -253,6 +363,7 @@ fn normalize_token(s: &str) -> String {
         .collect()
 }
 
+#[cfg(not(target_os = "macos"))]
 fn choose_display_name(pe: &PeVersionInfo, fallback: &str, exe_path: &Path) -> String {
     let candidate = pe.product_name.trim();
     if is_usable_product_name(candidate) {
@@ -272,6 +383,7 @@ fn choose_display_name(pe: &PeVersionInfo, fallback: &str, exe_path: &Path) -> S
         .to_string()
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn is_usable_product_name(s: &str) -> bool {
     if s.len() < 2 || s.len() > 80 {
         return false;
@@ -290,6 +402,7 @@ fn is_usable_product_name(s: &str) -> bool {
         || alpha_only.contains("microsoft windows operating system"))
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn clean_version_string(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -471,12 +584,29 @@ pub fn launch_portable_app(exe_path: &Path, working_dir: &Path) -> CoreResult<()
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn launch_portable_app(exe_path: &Path, _working_dir: &Path) -> CoreResult<()> {
+    if !exe_path.exists() {
+        return Err(CoreError::NotFound(format!(
+            "Portable application not found: {}",
+            exe_path.display()
+        )));
+    }
+    std::process::Command::new("/usr/bin/open")
+        .arg(exe_path)
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn launch_portable_app(_exe_path: &Path, _working_dir: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-/// Create a `.lnk` shortcut for a portable application on the Desktop or in the Start Menu.
+/// Create a shortcut for a portable application:
+/// - Windows: `.lnk` on Desktop or Start Menu.
+/// - macOS: symlink on `~/Desktop` or inside `~/Applications`.
+#[cfg(not(target_os = "macos"))]
 pub fn create_portable_shortcut(
     exe_path: &Path,
     name: &str,
@@ -498,7 +628,66 @@ pub fn create_portable_shortcut(
     Ok(lnk_path)
 }
 
+#[cfg(target_os = "macos")]
+pub fn create_portable_shortcut(
+    exe_path: &Path,
+    name: &str,
+    location: ShortcutLocation,
+) -> CoreResult<PathBuf> {
+    if !exe_path.exists() {
+        return Err(CoreError::NotFound(format!(
+            "Portable application not found: {}",
+            exe_path.display()
+        )));
+    }
+
+    let target_dir = resolve_shortcut_dir(location)?;
+    fs::create_dir_all(&target_dir)?;
+
+    let safe_name = sanitize_shortcut_filename(name);
+    let is_app_bundle = exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("app"))
+        .unwrap_or(false);
+    let link_name = if is_app_bundle && !safe_name.to_ascii_lowercase().ends_with(".app") {
+        format!("{}.app", safe_name)
+    } else {
+        safe_name
+    };
+    let link_path = target_dir.join(link_name);
+    create_macos_symlink_at(exe_path, &link_path)?;
+    Ok(link_path)
+}
+
+#[cfg(target_os = "macos")]
+pub fn create_macos_symlink_at(target: &Path, link_path: &Path) -> CoreResult<()> {
+    if let Ok(meta) = fs::symlink_metadata(link_path) {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(link_path)?;
+        } else {
+            return Err(CoreError::SafetyBlocked(format!(
+                "Refusing to overwrite existing non-symlink at {}",
+                link_path.display()
+            )));
+        }
+    }
+    std::os::unix::fs::symlink(target, link_path)?;
+    Ok(())
+}
+
 fn resolve_shortcut_dir(location: ShortcutLocation) -> CoreResult<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME")
+            .map_err(|_| CoreError::NotFound("HOME environment variable not set".to_string()))?;
+        match location {
+            ShortcutLocation::Desktop => Ok(PathBuf::from(home).join("Desktop")),
+            ShortcutLocation::StartMenu => Ok(PathBuf::from(home).join("Applications")),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     match location {
         ShortcutLocation::Desktop => {
             let profile = std::env::var("USERPROFILE").map_err(|_| {
@@ -595,6 +784,7 @@ pub fn create_shortcut_at(_exe_path: &Path, _lnk_path: &Path, _description: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use crate::unlocker::resolve_shortcut_target;
     use tempfile::tempdir;
 
@@ -615,6 +805,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_scan_portable_apps_and_pe_version_and_shortcut() {
         let dir = tempdir().unwrap();
@@ -651,6 +842,39 @@ mod tests {
             fs::canonicalize(&resolved).unwrap(),
             fs::canonicalize(&copied_exe).unwrap()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_scan_portable_app_bundles_and_symlink() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("CustomTools");
+        let bundle = root.join("SidecarTool.app");
+        let contents = bundle.join("Contents");
+        fs::create_dir_all(contents.join("MacOS")).unwrap();
+        fs::write(
+            contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleDisplayName</key><string>Sidecar Tool</string>
+  <key>CFBundleIdentifier</key><string>com.sidecar.tool</string>
+  <key>CFBundleShortVersionString</key><string>1.4.2</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        fs::write(contents.join("MacOS/SidecarTool"), vec![0u8; 4096]).unwrap();
+
+        let found = scan_portable_apps(&[root.to_string_lossy().to_string()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Sidecar Tool");
+        assert_eq!(found[0].version, "1.4.2");
+        assert!(!found[0].is_single_file);
+        assert!(found[0].size_bytes >= 4096);
+
+        let link = dir.path().join("Sidecar Tool.app");
+        create_macos_symlink_at(&bundle, &link).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), bundle);
     }
 
     #[test]
