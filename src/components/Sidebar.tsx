@@ -1,17 +1,20 @@
 import {
   Activity,
   ArchiveRestore,
+  HardDrive,
   Layers,
   Settings,
   ShoppingBag,
   Wrench,
 } from "lucide-react";
 import type { Dict } from "../i18n";
-import type { NavTab } from "../types";
-import { formatSizeKb } from "../utils/format";
+import type { NavTab, SystemStatus } from "../types";
+import { formatBytes, formatSizeKb } from "../utils/format";
+import { isMacPlatform, resolveCapabilities } from "../utils/platform";
 
 interface SidebarProps {
   dict: Dict;
+  status: SystemStatus | null;
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   counts: {
@@ -22,43 +25,89 @@ interface SidebarProps {
     activeTracks: number;
     backups: number;
   };
+  devCacheBytes: number;
+  devCacheScanning?: boolean;
   totalSizeKb: number;
   resolvingSizes?: boolean;
 }
 
 export function Sidebar({
   dict,
+  status,
   activeTab,
   onSelectTab,
   counts,
+  devCacheBytes,
+  devCacheScanning = false,
   totalSizeKb,
   resolvingSizes = false,
 }: SidebarProps) {
+  const isMac = isMacPlatform(status);
+  const capabilities = resolveCapabilities(status);
+  const showSeparateStoreTab = capabilities.hasSeparateStoreTab;
+
   const mainItems: Array<{
     id: NavTab;
     label: string;
     icon: typeof Layers;
-    badge?: number;
+    badgeText?: string;
     pulse?: boolean;
   }> = [
-    { id: "apps", label: dict.nav.apps, icon: Layers, badge: counts.apps },
-    { id: "store", label: dict.nav.store, icon: ShoppingBag, badge: counts.store },
-    { id: "tools", label: dict.nav.tools, icon: Wrench, badge: counts.tools },
+    {
+      id: "apps",
+      label: dict.nav.apps,
+      icon: Layers,
+      badgeText:
+        (showSeparateStoreTab ? counts.apps : counts.apps + counts.store) > 0
+          ? String(showSeparateStoreTab ? counts.apps : counts.apps + counts.store)
+          : undefined,
+    },
+    ...(showSeparateStoreTab
+      ? [
+          {
+            id: "store" as NavTab,
+            label: dict.nav.store,
+            icon: ShoppingBag,
+            badgeText: counts.store > 0 ? String(counts.store) : undefined,
+          },
+        ]
+      : []),
+    {
+      id: "devcache",
+      label: dict.nav.devcache,
+      icon: HardDrive,
+      badgeText: devCacheBytes > 0 ? formatBytes(devCacheBytes) : undefined,
+      pulse: devCacheScanning,
+    },
+    {
+      id: "tools",
+      label: dict.nav.tools,
+      icon: Wrench,
+      badgeText: counts.tools > 0 ? String(counts.tools) : undefined,
+    },
     {
       id: "tracker",
       label: dict.nav.tracker,
       icon: Activity,
-      badge: counts.activeTracks > 0 ? counts.activeTracks : counts.traces,
+      badgeText:
+        (counts.activeTracks > 0 ? counts.activeTracks : counts.traces) > 0
+          ? String(counts.activeTracks > 0 ? counts.activeTracks : counts.traces)
+          : undefined,
       pulse: counts.activeTracks > 0,
     },
-    { id: "backups", label: dict.nav.backups, icon: ArchiveRestore, badge: counts.backups },
+    {
+      id: "backups",
+      label: dict.nav.backups,
+      icon: ArchiveRestore,
+      badgeText: counts.backups > 0 ? String(counts.backups) : undefined,
+    },
   ];
 
   const renderNavButton = (item: {
     id: NavTab;
     label: string;
     icon: typeof Layers;
-    badge?: number;
+    badgeText?: string;
     pulse?: boolean;
   }) => {
     const Icon = item.icon;
@@ -85,18 +134,20 @@ export function Sidebar({
           />
           <span className="truncate">{item.label}</span>
         </span>
-        {item.badge !== undefined && item.badge > 0 && (
+        {(item.badgeText || item.pulse) && (
           <span className="ml-2 flex shrink-0 items-center gap-1.5">
             {item.pulse && (
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--success-text)] animate-pulse" />
             )}
-            <span
-              className={`num-tabular text-[11.5px] ${
-                active ? "text-[var(--text-secondary)]" : "text-[var(--text-tertiary)]"
-              }`}
-            >
-              {item.badge}
-            </span>
+            {item.badgeText && (
+              <span
+                className={`num-tabular text-[11.5px] ${
+                  active ? "text-[var(--text-secondary)]" : "text-[var(--text-tertiary)]"
+                }`}
+              >
+                {item.badgeText}
+              </span>
+            )}
           </span>
         )}
       </button>
@@ -135,7 +186,7 @@ export function Sidebar({
           </div>
 
           <p className="mt-2.5 text-[10.5px] leading-[1.45] text-[var(--text-tertiary)]">
-            {dict.appList.dropHint}
+            {isMac ? dict.appList.dropHintMac : dict.appList.dropHint}
           </p>
         </div>
       </div>

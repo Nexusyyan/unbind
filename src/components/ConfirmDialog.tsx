@@ -78,7 +78,7 @@ export function ConfirmDialog({
             {description}
           </p>
           {detail && (
-            <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[11.5px] break-all text-[var(--text-primary)]">
+            <div className="max-h-48 overflow-y-auto rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[11.5px] whitespace-pre-line break-all text-[var(--text-primary)]">
               {detail}
             </div>
           )}

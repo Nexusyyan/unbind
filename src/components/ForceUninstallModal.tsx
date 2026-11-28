@@ -2,10 +2,12 @@ import { useEffect, useState } from "react";
 import { FileSearch, FolderOpen, Hammer, Loader2, Lock, Skull, X } from "lucide-react";
 import { api } from "../api/client";
 import type { Dict } from "../i18n";
-import type { InstalledApp, LeftoverItem, LockingProcessInfo } from "../types";
+import type { InstalledApp, LeftoverItem, LockingProcessInfo, SystemStatus } from "../types";
+import { isMacPlatform } from "../utils/platform";
 
 interface ForceUninstallModalProps {
   dict: Dict;
+  status: SystemStatus | null;
   initialPath?: string;
   onClose: () => void;
   onProceedToReview: (targetApp: InstalledApp, leftovers: LeftoverItem[]) => void;
@@ -13,10 +15,12 @@ interface ForceUninstallModalProps {
 
 export function ForceUninstallModal({
   dict,
+  status,
   initialPath = "",
   onClose,
   onProceedToReview,
 }: ForceUninstallModalProps) {
+  const isMac = isMacPlatform(status);
   const [targetPath, setTargetPath] = useState(initialPath);
   const [scanning, setScanning] = useState(false);
   const [checkingLocks, setCheckingLocks] = useState(false);
@@ -35,9 +39,11 @@ export function ForceUninstallModal({
   }, [scanning, checkingLocks, onClose]);
 
   const handlePickFile = async () => {
-    const picked = await api.pickFile([
-      { name: "Executable or Shortcut", extensions: ["exe", "lnk", "msi"] },
-    ]);
+    const picked = await api.pickFile(
+      isMac
+        ? [{ name: "Application or Package", extensions: ["app", "dmg", "pkg"] }]
+        : [{ name: "Executable or Shortcut", extensions: ["exe", "lnk", "msi"] }],
+    );
     if (picked) {
       setTargetPath(picked);
       setLocks(null);
@@ -111,7 +117,7 @@ export function ForceUninstallModal({
 
         <div className="space-y-4 px-6 py-5">
           <p className="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-            {dict.force.desc}
+            {isMac ? dict.force.descMac : dict.force.desc}
           </p>
 
           <div className="space-y-2">
@@ -122,7 +128,7 @@ export function ForceUninstallModal({
               type="text"
               value={targetPath}
               onChange={(e) => setTargetPath(e.target.value)}
-              placeholder="C:\Program Files\StubbornApp\app.exe"
+              placeholder={isMac ? dict.force.placeholderMac : "C:\\Program Files\\StubbornApp\\app.exe"}
               className="ui-input h-9 w-full px-3 font-mono text-[12px]"
             />
             <div className="flex flex-wrap gap-1.5 pt-0.5">
@@ -135,7 +141,7 @@ export function ForceUninstallModal({
                   className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
                   strokeWidth={1.5}
                 />
-                {dict.force.pickFile}
+                {isMac ? dict.force.pickFileMac : dict.force.pickFile}
               </button>
               <button
                 type="button"

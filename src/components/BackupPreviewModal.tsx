@@ -5,6 +5,8 @@ import type { BackupEntry } from "../types";
 
 interface BackupPreviewModalProps {
   dict: Dict;
+  title?: string;
+  openDirLabel?: string;
   backup: BackupEntry;
   content: string;
   onCopy: () => void;
@@ -15,6 +17,8 @@ interface BackupPreviewModalProps {
 
 export function BackupPreviewModal({
   dict,
+  title,
+  openDirLabel,
   backup,
   content,
   onCopy,
@@ -47,7 +51,7 @@ export function BackupPreviewModal({
         <div className="flex items-start justify-between gap-3 border-b border-[var(--border-hairline)] px-6 py-4">
           <div className="min-w-0">
             <h2 className="text-[15px] font-medium text-[var(--text-primary)]">
-              {dict.backups.previewTitle} - {backup.appName}
+              {title ?? dict.backups.previewTitle} - {backup.appName}
             </h2>
             <div className="mt-0.5 truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
               {backup.filename}
@@ -81,7 +85,7 @@ export function BackupPreviewModal({
               className="ui-btn-ghost h-8 px-2.5 text-[12px]"
             >
               <FolderOpen className="h-3.5 w-3.5 text-[var(--text-tertiary)]" strokeWidth={1.5} />
-              <span>{dict.common.openDir}</span>
+              <span>{openDirLabel ?? dict.common.openDir}</span>
             </button>
           </div>
           <div className="flex items-center gap-2">

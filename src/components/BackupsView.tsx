@@ -15,13 +15,15 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import type { Dict } from "../i18n";
-import type { BackupEntry, OperationLogEntry } from "../types";
+import type { BackupEntry, OperationLogEntry, SystemStatus } from "../types";
 import { formatBytes, formatDateTime } from "../utils/format";
+import { isMacPlatform, resolveCapabilities } from "../utils/platform";
 import { BackupPreviewModal } from "./BackupPreviewModal";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface BackupsViewProps {
   dict: Dict;
+  status: SystemStatus | null;
   backups: BackupEntry[];
   logs: OperationLogEntry[];
   onRefresh: () => void;
@@ -32,11 +34,16 @@ type LogStatusFilter = "all" | "success" | "failed";
 
 export function BackupsView({
   dict,
+  status,
   backups,
   logs,
   onRefresh,
   onNotify,
 }: BackupsViewProps) {
+  const isMac = isMacPlatform(status);
+  const capabilities = resolveCapabilities(status);
+  const revealDirLabel = isMac ? dict.common.revealInFinder : dict.common.openDir;
+
   const [subTab, setSubTab] = useState<"backups" | "logs">("backups");
   const [creatingRp, setCreatingRp] = useState(false);
 
@@ -87,7 +94,7 @@ export function BackupsView({
       const content = await api.previewRegistryBackup(backup.path);
       setPreviewState({ backup, content });
     } catch (err) {
-      onNotify("error", dict.backups.previewTitle, String(err));
+      onNotify("error", isMac ? dict.backups.previewTitleMac : dict.backups.previewTitle, String(err));
     }
   };
 
@@ -96,12 +103,20 @@ export function BackupsView({
     setBusyAction(true);
     try {
       await api.restoreRegistryBackup(pendingRestore.path);
-      onNotify("success", dict.backups.restoredToast, pendingRestore.filename);
+      onNotify(
+        "success",
+        isMac ? dict.backups.restoredToastMac : dict.backups.restoredToast,
+        pendingRestore.filename,
+      );
       setPendingRestore(null);
       setPreviewState(null);
       onRefresh();
     } catch (err) {
-      onNotify("error", dict.backups.restoreConfirmTitle, String(err));
+      onNotify(
+        "error",
+        isMac ? dict.backups.restoreConfirmTitleMac : dict.backups.restoreConfirmTitle,
+        String(err),
+      );
     } finally {
       setBusyAction(false);
     }
@@ -116,7 +131,11 @@ export function BackupsView({
       setPendingDeleteBackup(null);
       onRefresh();
     } catch (err) {
-      onNotify("error", dict.backups.deleteBackupTitle, String(err));
+      onNotify(
+        "error",
+        isMac ? dict.backups.deleteBackupTitleMac : dict.backups.deleteBackupTitle,
+        String(err),
+      );
     } finally {
       setBusyAction(false);
     }
@@ -145,30 +164,32 @@ export function BackupsView({
               {dict.backups.title}
             </h1>
             <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-              {dict.backups.subtitle}
+              {isMac ? dict.backups.subtitleMac : dict.backups.subtitle}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-0.5">
-            <button
-              type="button"
-              disabled={creatingRp}
-              onClick={handleCreateRestorePoint}
-              className="ui-btn-ghost h-8 px-2.5"
-            >
-              {creatingRp ? (
-                <Loader2
-                  className="h-3.5 w-3.5 animate-spin text-[var(--text-tertiary)]"
-                  strokeWidth={1.5}
-                />
-              ) : (
-                <ShieldPlus
-                  className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
-                  strokeWidth={1.5}
-                />
-              )}
-              <span>{dict.backups.createRestorePoint}</span>
-            </button>
+            {capabilities.hasRestorePoints && (
+              <button
+                type="button"
+                disabled={creatingRp}
+                onClick={handleCreateRestorePoint}
+                className="ui-btn-ghost h-8 px-2.5"
+              >
+                {creatingRp ? (
+                  <Loader2
+                    className="h-3.5 w-3.5 animate-spin text-[var(--text-tertiary)]"
+                    strokeWidth={1.5}
+                  />
+                ) : (
+                  <ShieldPlus
+                    className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
+                    strokeWidth={1.5}
+                  />
+                )}
+                <span>{dict.backups.createRestorePoint}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => api.openBackupsFolder()}
@@ -214,7 +235,7 @@ export function BackupsView({
                 }`}
                 strokeWidth={1.5}
               />
-              <span>{dict.backups.tabBackups}</span>
+              <span>{isMac ? dict.backups.tabBackupsMac : dict.backups.tabBackups}</span>
               <span className="num-tabular text-[11.5px] text-[var(--text-tertiary)]">
                 {backups.length}
               </span>
@@ -259,7 +280,7 @@ export function BackupsView({
         {subTab === "backups" ? (
           backups.length === 0 ? (
             <div className="rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] py-14 text-center text-[12.5px] text-[var(--text-secondary)]">
-              {dict.backups.emptyBackups}
+              {isMac ? dict.backups.emptyBackupsMac : dict.backups.emptyBackups}
             </div>
           ) : (
             <div className="divide-y divide-[var(--border-hairline)]">
@@ -299,8 +320,8 @@ export function BackupsView({
                     <button
                       type="button"
                       onClick={() => api.openPathInExplorer(b.path)}
-                      title={dict.common.openDir}
-                      aria-label={dict.common.openDir}
+                      title={revealDirLabel}
+                      aria-label={revealDirLabel}
                       className="ui-btn-ghost h-7.5 w-7.5 p-0"
                     >
                       <FolderOpen
@@ -425,6 +446,8 @@ export function BackupsView({
       {previewState && (
         <BackupPreviewModal
           dict={dict}
+          title={isMac ? dict.backups.previewTitleMac : dict.backups.previewTitle}
+          openDirLabel={revealDirLabel}
           backup={previewState.backup}
           content={previewState.content}
           onClose={() => setPreviewState(null)}
@@ -443,8 +466,8 @@ export function BackupsView({
 
       {pendingRestore && (
         <ConfirmDialog
-          title={dict.backups.restoreConfirmTitle}
-          description={dict.backups.restoreConfirmDesc}
+          title={isMac ? dict.backups.restoreConfirmTitleMac : dict.backups.restoreConfirmTitle}
+          description={isMac ? dict.backups.restoreConfirmDescMac : dict.backups.restoreConfirmDesc}
           detail={pendingRestore.filename}
           confirmLabel={dict.common.restore}
           cancelLabel={dict.common.cancel}
@@ -456,8 +479,8 @@ export function BackupsView({
 
       {pendingDeleteBackup && (
         <ConfirmDialog
-          title={dict.backups.deleteBackupTitle}
-          description={dict.backups.deleteBackupDesc}
+          title={isMac ? dict.backups.deleteBackupTitleMac : dict.backups.deleteBackupTitle}
+          description={isMac ? dict.backups.deleteBackupDescMac : dict.backups.deleteBackupDesc}
           detail={pendingDeleteBackup.filename}
           confirmLabel={dict.common.delete}
           cancelLabel={dict.common.cancel}

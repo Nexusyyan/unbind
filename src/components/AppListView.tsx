@@ -34,13 +34,21 @@ import type {
   ExportFormat,
   InstalledApp,
   PackageManagerKind,
+  SystemStatus,
   WingetUpdateInfo,
 } from "../types";
-import { computeFilterCounts, filterAndSortApps, formatSizeKb } from "../utils/format";
+import {
+  computeFilterCounts,
+  filterAndSortApps,
+  formatArchLabel,
+  formatSizeKb,
+} from "../utils/format";
+import { isMacPlatform, resolveCapabilities } from "../utils/platform";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface AppListViewProps {
   dict: Dict;
+  status: SystemStatus | null;
   apps: InstalledApp[];
   loading: boolean;
   storeOnly: boolean;
@@ -71,6 +79,8 @@ interface AppListViewProps {
 
 function packageManagerBadge(pm?: PackageManagerKind): string | null {
   switch (pm) {
+    case "homebrew":
+      return "Brew";
     case "scoop":
       return "Scoop";
     case "chocolatey":
@@ -84,6 +94,7 @@ function packageManagerBadge(pm?: PackageManagerKind): string | null {
 
 export function AppListView({
   dict,
+  status,
   apps,
   loading,
   storeOnly,
@@ -110,6 +121,12 @@ export function AppListView({
   onNotify,
 }: AppListViewProps) {
   const { query, filterMode, sortField, sortDesc } = viewState;
+  const isMac = isMacPlatform(status);
+  const capabilities = resolveCapabilities(status);
+  const includeStoreInApps = !storeOnly && !capabilities.hasSeparateStoreTab;
+  const isHomebrew = capabilities.packageManagerName === "homebrew";
+  const hasPkgManager = capabilities.packageManagerName !== "";
+  const revealFolderLabel = isMac ? dict.appList.revealInFinder : dict.appList.openFolder;
 
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
   const [batchMode, setBatchMode] = useState(false);
@@ -162,6 +179,7 @@ export function AppListView({
     () =>
       filterAndSortApps(apps, {
         storeOnly,
+        includeStoreInApps,
         query,
         filterMode,
         sortField,
@@ -170,30 +188,41 @@ export function AppListView({
         showWindowsUpdates: settings.showWindowsUpdates,
         updatableAppIds,
       }),
-    [apps, storeOnly, query, filterMode, sortField, sortDesc, settings, updatableAppIds],
+    [
+      apps,
+      storeOnly,
+      includeStoreInApps,
+      query,
+      filterMode,
+      sortField,
+      sortDesc,
+      settings,
+      updatableAppIds,
+    ],
   );
 
   const filterCounts = useMemo(
     () =>
       computeFilterCounts(apps, {
         storeOnly,
+        includeStoreInApps,
         query,
         showSystemComponents: settings.showSystemComponents,
         showWindowsUpdates: settings.showWindowsUpdates,
         updatableAppIds,
       }),
-    [apps, storeOnly, query, settings, updatableAppIds],
+    [apps, storeOnly, includeStoreInApps, query, settings, updatableAppIds],
   );
 
   const matchedUpdatables = useMemo(() => {
     const list: Array<{ app: InstalledApp; update: WingetUpdateInfo }> = [];
     for (const app of apps) {
-      if (app.kind === "storeApp") continue;
+      if (capabilities.hasSeparateStoreTab && app.kind === "storeApp") continue;
       const upd = wingetUpdates[app.id];
       if (upd) list.push({ app, update: upd });
     }
     return list;
-  }, [apps, wingetUpdates]);
+  }, [apps, wingetUpdates, capabilities.hasSeparateStoreTab]);
 
   const maxSizeKb = useMemo(
     () => Math.max(1, ...visibleApps.map((a) => a.estimatedSizeKb)),
@@ -342,8 +371,11 @@ export function AppListView({
   );
 
   const cleanableBrokenApps = useMemo(
-    () => visibleApps.filter((a) => !a.isValidEntry && Boolean(a.registryKey)),
-    [visibleApps],
+    () =>
+      capabilities.hasRegistry
+        ? visibleApps.filter((a) => !a.isValidEntry && Boolean(a.registryKey))
+        : [],
+    [visibleApps, capabilities.hasRegistry],
   );
 
   const handleCopyText = async (text: string) => {
@@ -359,7 +391,7 @@ export function AppListView({
     try {
       await api.openPathInExplorer(path);
     } catch (err) {
-      onNotify("error", dict.appList.openFolder, String(err));
+      onNotify("error", revealFolderLabel, String(err));
     }
   };
 
@@ -387,12 +419,29 @@ export function AppListView({
       ]
     : [
         { id: "all", label: dict.toolbar.filterAll, count: filterCounts.all },
+        ...(includeStoreInApps
+          ? [
+              {
+                id: "appStore" as AppFilterMode,
+                label: dict.toolbar.filterAppStore,
+                count: filterCounts.appStore,
+              },
+            ]
+          : []),
         ...(wingetChecked || filterCounts.updatable > 0
-          ? [{ id: "updatable" as AppFilterMode, label: dict.toolbar.filterUpdatable, count: filterCounts.updatable }]
+          ? [
+              {
+                id: "updatable" as AppFilterMode,
+                label: dict.toolbar.filterUpdatable,
+                count: filterCounts.updatable,
+              },
+            ]
           : []),
         { id: "recent", label: dict.toolbar.filterRecent, count: filterCounts.recent },
         { id: "large", label: dict.toolbar.filterLarge, count: filterCounts.large },
-        { id: "broken", label: dict.toolbar.filterBroken, count: filterCounts.broken },
+        ...(capabilities.hasRegistry
+          ? [{ id: "broken" as AppFilterMode, label: dict.toolbar.filterBroken, count: filterCounts.broken }]
+          : []),
         { id: "system", label: dict.toolbar.filterSystem, count: filterCounts.system },
       ];
 
@@ -430,7 +479,9 @@ export function AppListView({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={dict.toolbar.searchPlaceholder}
+              placeholder={
+                isMac ? dict.toolbar.searchPlaceholderMac : dict.toolbar.searchPlaceholder
+              }
               className="h-full w-full bg-transparent pr-8 pl-9.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none"
             />
             {query && (
@@ -459,7 +510,7 @@ export function AppListView({
               <span>{dict.toolbar.refresh}</span>
             </button>
 
-            {!storeOnly && (
+            {!storeOnly && hasPkgManager && (
               <button
                 type="button"
                 onClick={() => void onCheckWingetUpdates()}
@@ -478,7 +529,11 @@ export function AppListView({
                   />
                 )}
                 <span>
-                  {checkingWinget ? dict.toolbar.checkingUpdates : dict.toolbar.checkUpdates}
+                  {checkingWinget
+                    ? dict.toolbar.checkingUpdates
+                    : isHomebrew
+                      ? dict.toolbar.checkBrewUpdates
+                      : dict.toolbar.checkUpdates}
                 </span>
               </button>
             )}
@@ -580,16 +635,19 @@ export function AppListView({
               );
             })}
 
-            {!storeOnly && filterMode === "broken" && cleanableBrokenApps.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setConfirmCleanBroken(true)}
-                className="ui-btn-danger-subtle ml-1.5 h-7 px-2.5 text-[11.5px]"
-              >
-                <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
-                <span>{dict.toolbar.cleanAllBroken}</span>
-              </button>
-            )}
+            {!storeOnly &&
+              capabilities.hasRegistry &&
+              filterMode === "broken" &&
+              cleanableBrokenApps.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmCleanBroken(true)}
+                  className="ui-btn-danger-subtle ml-1.5 h-7 px-2.5 text-[11.5px]"
+                >
+                  <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>{dict.toolbar.cleanAllBroken}</span>
+                </button>
+              )}
 
             {!storeOnly &&
               filterMode === "updatable" &&
@@ -697,15 +755,17 @@ export function AppListView({
                 <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                 {dict.toolbar.batchUninstall}
               </button>
-              <button
-                type="button"
-                disabled={selectedBatchApps.length === 0}
-                onClick={() => onBatchUninstall(selectedBatchApps, true)}
-                className="ui-btn-primary h-7 px-2.5 text-[12px]"
-              >
-                <Zap className="h-3.5 w-3.5" strokeWidth={1.5} />
-                {dict.toolbar.batchQuiet}
-              </button>
+              {!isMac && (
+                <button
+                  type="button"
+                  disabled={selectedBatchApps.length === 0}
+                  onClick={() => onBatchUninstall(selectedBatchApps, true)}
+                  className="ui-btn-primary h-7 px-2.5 text-[12px]"
+                >
+                  <Zap className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  {dict.toolbar.batchQuiet}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setBatchIds(new Set())}
@@ -880,6 +940,11 @@ export function AppListView({
                                 {dict.appList.brokenBadge}
                               </span>
                             )}
+                            {includeStoreInApps && app.kind === "storeApp" && (
+                              <span className="shrink-0 rounded-full bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                                {dict.appList.appStoreBadge}
+                              </span>
+                            )}
                             {pmTag && (
                               <span className="shrink-0 rounded-full bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
                                 {pmTag}
@@ -897,7 +962,7 @@ export function AppListView({
                         </div>
                       </div>
 
-                      {/* Version (+ Subtle Winget Update Indicator) */}
+                      {/* Version (+ Subtle Winget / Brew Update Indicator) */}
                       <div className="min-w-0">
                         <div
                           className={`num-tabular truncate text-[12px] ${
@@ -966,8 +1031,8 @@ export function AppListView({
                           <button
                             type="button"
                             onClick={() => handleOpenFolder(app.installLocation)}
-                            title={dict.appList.openFolder}
-                            aria-label={dict.appList.openFolder}
+                            title={revealFolderLabel}
+                            aria-label={revealFolderLabel}
                             className="ui-btn-ghost h-7 w-7 p-0"
                           >
                             <FolderOpen
@@ -1055,8 +1120,12 @@ export function AppListView({
                   )}
                   <span>
                     {upgradingIds.has(selectedApp.id)
-                      ? dict.winget.upgrading
-                      : dict.winget.upgradeAction}
+                      ? isHomebrew
+                        ? dict.homebrew.upgrading
+                        : dict.winget.upgrading
+                      : isHomebrew
+                        ? dict.homebrew.upgradeAction
+                        : dict.winget.upgradeAction}
                   </span>
                 </button>
               </div>
@@ -1066,25 +1135,33 @@ export function AppListView({
               <button
                 type="button"
                 onClick={() => onUninstall(selectedApp, false)}
-                className="ui-btn-danger-subtle h-8"
+                className={`ui-btn-danger-subtle h-8 ${
+                  isMac && !selectedApp.quietUninstallString && selectedApp.kind === "storeApp"
+                    ? "col-span-2"
+                    : ""
+                }`}
               >
                 <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{dict.appList.uninstall}</span>
               </button>
-              <button
-                type="button"
-                disabled={!selectedApp.quietUninstallString}
-                onClick={() => onUninstall(selectedApp, true)}
-                className="ui-btn-secondary h-8"
-              >
-                <Zap className="h-3.5 w-3.5 text-[var(--text-tertiary)]" strokeWidth={1.5} />
-                <span>{dict.appList.quietUninstall}</span>
-              </button>
-              {selectedApp.kind !== "storeApp" && (
+              {(!isMac || Boolean(selectedApp.quietUninstallString)) && (
+                <button
+                  type="button"
+                  disabled={!selectedApp.quietUninstallString}
+                  onClick={() => onUninstall(selectedApp, true)}
+                  className="ui-btn-secondary h-8"
+                >
+                  <Zap className="h-3.5 w-3.5 text-[var(--text-tertiary)]" strokeWidth={1.5} />
+                  <span>{dict.appList.quietUninstall}</span>
+                </button>
+              )}
+              {(selectedApp.kind !== "storeApp" || isMac) && (
                 <button
                   type="button"
                   onClick={() => onForceUninstall(selectedApp)}
-                  className="ui-btn-secondary col-span-2 h-8"
+                  className={`ui-btn-secondary h-8 ${
+                    isMac && !selectedApp.quietUninstallString ? "" : "col-span-2"
+                  }`}
                 >
                   <Hammer
                     className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
@@ -1107,10 +1184,10 @@ export function AppListView({
                     className="h-3 w-3 text-[var(--text-tertiary)]"
                     strokeWidth={1.5}
                   />
-                  {dict.appList.openFolder}
+                  {revealFolderLabel}
                 </button>
               )}
-              {selectedApp.registryKey && (
+              {capabilities.hasRegistry && selectedApp.registryKey && (
                 <button
                   type="button"
                   onClick={() => handleOpenReg(selectedApp.registryKey)}
@@ -1167,12 +1244,36 @@ export function AppListView({
               />
               <MetaRow
                 label={dict.inspector.typeScope}
-                value={`${selectedApp.kind.toUpperCase()} / ${selectedApp.scope} / ${selectedApp.arch}`}
+                value={`${
+                  selectedApp.kind === "storeApp" && isMac
+                    ? dict.appList.appStoreBadge
+                    : selectedApp.kind === "macApp"
+                      ? "macOS App"
+                      : selectedApp.kind.toUpperCase()
+                } / ${selectedApp.scope} / ${formatArchLabel(selectedApp.arch)}`}
               />
               {packageManagerBadge(selectedApp.packageManager) && (
                 <MetaRow
                   label={dict.inspector.packageManager}
                   value={packageManagerBadge(selectedApp.packageManager) ?? ""}
+                />
+              )}
+              {selectedApp.bundleId && (
+                <MetaRow
+                  label={dict.inspector.bundleId}
+                  value={selectedApp.bundleId}
+                  mono
+                  copyLabel={dict.common.copy}
+                  onCopy={() => handleCopyText(selectedApp.bundleId ?? "")}
+                />
+              )}
+              {selectedApp.caskToken && (
+                <MetaRow
+                  label={dict.inspector.caskToken}
+                  value={selectedApp.caskToken}
+                  mono
+                  copyLabel={dict.common.copy}
+                  onCopy={() => handleCopyText(selectedApp.caskToken ?? "")}
                 />
               )}
               {selectedApp.installLocation && (
@@ -1184,7 +1285,7 @@ export function AppListView({
                   onCopy={() => handleCopyText(selectedApp.installLocation)}
                 />
               )}
-              {selectedApp.registryKey && (
+              {capabilities.hasRegistry && selectedApp.registryKey && (
                 <MetaRow
                   label={dict.inspector.registryKey}
                   value={selectedApp.registryKey}
@@ -1256,7 +1357,7 @@ export function AppListView({
               onClick={() => onUninstall(contextMenu.app, true)}
             />
           )}
-          {contextMenu.app.kind !== "storeApp" && (
+          {(contextMenu.app.kind !== "storeApp" || isMac) && (
             <CtxItem
               icon={Hammer}
               label={dict.appList.forceRemove}
@@ -1267,11 +1368,11 @@ export function AppListView({
           {contextMenu.app.installLocation && (
             <CtxItem
               icon={FolderOpen}
-              label={dict.appList.openFolder}
+              label={revealFolderLabel}
               onClick={() => handleOpenFolder(contextMenu.app.installLocation)}
             />
           )}
-          {contextMenu.app.registryKey && (
+          {capabilities.hasRegistry && contextMenu.app.registryKey && (
             <CtxItem
               icon={KeyRound}
               label={dict.appList.openRegedit}
@@ -1295,7 +1396,7 @@ export function AppListView({
         </div>
       )}
 
-      {confirmCleanBroken && (
+      {confirmCleanBroken && capabilities.hasRegistry && (
         <ConfirmDialog
           title={dict.toolbar.cleanAllBrokenTitle}
           description={dict.toolbar.cleanAllBrokenDesc}
@@ -1319,10 +1420,10 @@ export function AppListView({
 
       {pendingUpgrade && (
         <ConfirmDialog
-          title={dict.winget.confirmTitle}
-          description={dict.winget.confirmDesc}
+          title={isHomebrew ? dict.homebrew.confirmTitle : dict.winget.confirmTitle}
+          description={isHomebrew ? dict.homebrew.confirmDesc : dict.winget.confirmDesc}
           detail={`${pendingUpgrade.app.name} (${pendingUpgrade.update.packageId})\n${pendingUpgrade.update.currentVersion} -> ${pendingUpgrade.update.availableVersion}`}
-          confirmLabel={dict.winget.upgradeAction}
+          confirmLabel={isHomebrew ? dict.homebrew.upgradeAction : dict.winget.upgradeAction}
           cancelLabel={dict.common.cancel}
           busy={upgradingIds.has(pendingUpgrade.app.id)}
           onCancel={() => setPendingUpgrade(null)}
@@ -1336,8 +1437,8 @@ export function AppListView({
 
       {confirmBatchUpgrade && (
         <ConfirmDialog
-          title={dict.winget.confirmBatchTitle}
-          description={dict.winget.confirmBatchDesc}
+          title={isHomebrew ? dict.homebrew.confirmBatchTitle : dict.winget.confirmBatchTitle}
+          description={isHomebrew ? dict.homebrew.confirmBatchDesc : dict.winget.confirmBatchDesc}
           detail={`${matchedUpdatables.length} ${dict.status.programs}`}
           confirmLabel={dict.toolbar.upgradeAll}
           cancelLabel={dict.common.cancel}
@@ -1377,7 +1478,7 @@ function MetaRow({
             onClick={onCopy}
             title={copyLabel}
             aria-label={copyLabel}
-            className="ui-btn-ghost h-5 w-5 p-0 opacity-0 transition-opacity group-hover:opacity-100"
+            className="ui-btn-ghost h-5 w-5 p-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
           >
             <Copy className="h-3 w-3 text-[var(--text-tertiary)]" strokeWidth={1.5} />
           </button>

@@ -1,4 +1,12 @@
-import type { AppFilterMode, AppSortField, InstalledApp } from "../types";
+import type {
+  AppFilterMode,
+  AppSortField,
+  Arch,
+  DevCacheFilterMode,
+  DevCacheItem,
+  DevCacheViewMode,
+  InstalledApp,
+} from "../types";
 
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "-";
@@ -17,6 +25,22 @@ export function formatBytes(bytes: number): string {
 export function formatSizeKb(kb: number): string {
   if (!kb || kb <= 0) return "-";
   return formatBytes(kb * 1024);
+}
+
+export function formatArchLabel(arch: Arch): string {
+  switch (arch) {
+    case "universal":
+      return "Universal";
+    case "arm64":
+      return "ARM64";
+    case "x64":
+      return "x64";
+    case "x86":
+      return "x86";
+    case "neutral":
+    default:
+      return "Neutral";
+  }
 }
 
 export function isRecentDate(isoDate: string, days = 30, nowMs = Date.now()): boolean {
@@ -43,7 +67,7 @@ export function formatDateTime(iso: string): string {
 function matchesMultiTokenQuery(app: InstalledApp, tokens: string[]): boolean {
   if (tokens.length === 0) return true;
   const pkgTag = app.packageManager && app.packageManager !== "none" ? app.packageManager : "";
-  const hay = `${app.name} ${app.publisher} ${app.version} ${app.installLocation} ${app.packageFamilyName} ${pkgTag}`.toLowerCase();
+  const hay = `${app.name} ${app.publisher} ${app.version} ${app.installLocation} ${app.packageFamilyName} ${app.bundleId ?? ""} ${app.caskToken ?? ""} ${pkgTag}`.toLowerCase();
   return tokens.every((tok) => hay.includes(tok));
 }
 
@@ -51,6 +75,7 @@ export function computeFilterCounts(
   apps: InstalledApp[],
   options: {
     storeOnly: boolean;
+    includeStoreInApps?: boolean;
     query: string;
     showSystemComponents: boolean;
     showWindowsUpdates: boolean;
@@ -65,6 +90,7 @@ export function computeFilterCounts(
 
   const counts: Record<AppFilterMode, number> = {
     all: 0,
+    appStore: 0,
     updatable: 0,
     recent: 0,
     large: 0,
@@ -73,7 +99,9 @@ export function computeFilterCounts(
   };
 
   for (const app of apps) {
-    if (options.storeOnly ? app.kind !== "storeApp" : app.kind === "storeApp") {
+    if (options.storeOnly) {
+      if (app.kind !== "storeApp") continue;
+    } else if (!options.includeStoreInApps && app.kind === "storeApp") {
       continue;
     }
     if (!matchesMultiTokenQuery(app, tokens)) {
@@ -90,6 +118,7 @@ export function computeFilterCounts(
 
     if (visibleInStandard) {
       counts.all++;
+      if (app.kind === "storeApp") counts.appStore++;
       if (options.updatableAppIds?.has(app.id)) counts.updatable++;
       if (isRecentDate(app.installDate, 30)) counts.recent++;
       if (app.estimatedSizeKb >= 100 * 1024) counts.large++;
@@ -104,6 +133,7 @@ export function filterAndSortApps(
   apps: InstalledApp[],
   options: {
     storeOnly: boolean;
+    includeStoreInApps?: boolean;
     query: string;
     filterMode: AppFilterMode;
     sortField: AppSortField;
@@ -120,7 +150,9 @@ export function filterAndSortApps(
     .filter(Boolean);
 
   const filtered = apps.filter((app) => {
-    if (options.storeOnly ? app.kind !== "storeApp" : app.kind === "storeApp") {
+    if (options.storeOnly) {
+      if (app.kind !== "storeApp") return false;
+    } else if (!options.includeStoreInApps && app.kind === "storeApp") {
       return false;
     }
 
@@ -131,6 +163,9 @@ export function filterAndSortApps(
       if (!options.showWindowsUpdates && app.isWindowsUpdate) return false;
     }
 
+    if (options.filterMode === "appStore" && app.kind !== "storeApp") {
+      return false;
+    }
     if (options.filterMode === "updatable" && !options.updatableAppIds?.has(app.id)) {
       return false;
     }
@@ -164,4 +199,58 @@ export function filterAndSortApps(
         return a.name.toLowerCase().localeCompare(b.name.toLowerCase()) * dir;
     }
   });
+}
+
+const LARGE_CACHE_BYTES = 500 * 1024 * 1024;
+
+export function filterDevCacheItems(
+  items: DevCacheItem[],
+  options: {
+    mode: DevCacheViewMode;
+    filter: DevCacheFilterMode;
+    query: string;
+  },
+): DevCacheItem[] {
+  const tokens = options.query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  return items
+    .filter((item) => {
+      if (options.mode === "global" && item.source !== "global") return false;
+      if (options.mode === "workspace" && item.source !== "workspace") return false;
+
+      if (options.filter === "stale30") {
+        if (item.lastModifiedDays === null || item.lastModifiedDays < 30) return false;
+      } else if (options.filter === "stale90") {
+        if (item.lastModifiedDays === null || item.lastModifiedDays < 90) return false;
+      } else if (options.filter === "large") {
+        if (item.sizeBytes < LARGE_CACHE_BYTES) return false;
+      } else if (options.filter === "safe") {
+        if (item.safety !== "safe" || item.isActiveProject) return false;
+      }
+
+      if (tokens.length > 0) {
+        const childHay = item.children.map((c) => `${c.name} ${c.path}`).join(" ");
+        const hay = `${item.name} ${item.ecosystem} ${item.path} ${item.projectName ?? ""} ${item.artifactKind ?? ""} ${childHay}`.toLowerCase();
+        return tokens.every((tok) => hay.includes(tok));
+      }
+      return true;
+    })
+    .sort((a, b) => b.sizeBytes - a.sizeBytes || a.name.localeCompare(b.name));
+}
+
+export function formatInactiveDays(
+  days: number | null,
+  labels: { today: string; daysAgo: string; monthsAgo: string },
+): string {
+  if (days === null || days < 0) return "-";
+  if (days === 0) return labels.today;
+  if (days >= 60) {
+    const months = Math.floor(days / 30);
+    return labels.monthsAgo.replace("{months}", String(months));
+  }
+  return labels.daysAgo.replace("{days}", String(days));
 }

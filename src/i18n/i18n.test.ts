@@ -32,8 +32,28 @@ describe("bilingual i18n dictionaries", () => {
       expect(zhDict.tray[key].trim().length).toBeGreaterThan(0);
     }
     expect(enDict.tray.openMain).not.toEqual(zhDict.tray.openMain);
+    expect(enDict.tray.devcache).not.toEqual(zhDict.tray.devcache);
     expect(enDict.tray.quit).not.toEqual(zhDict.tray.quit);
     expect(enDict.tray.tooltip).not.toEqual(zhDict.tray.tooltip);
+  });
+
+  it("provides complete non-empty bilingual devCache and macOS strings", () => {
+    const enDict = getDict("en");
+    const zhDict = getDict("zh-CN");
+
+    expect(enDict.nav.devcache).not.toEqual(zhDict.nav.devcache);
+    expect(enDict.devCache.title).not.toEqual(zhDict.devCache.title);
+    expect(enDict.devCache.cleanSelected).not.toEqual(zhDict.devCache.cleanSelected);
+    expect(enDict.homebrew.upgradeAction).not.toEqual(zhDict.homebrew.upgradeAction);
+    expect(enDict.backups.tabBackupsMac).not.toEqual(zhDict.backups.tabBackupsMac);
+    expect(enDict.wizard.useTrashMac).not.toEqual(zhDict.wizard.useTrashMac);
+
+    for (const key of Object.keys(enDict.devCache.desc) as Array<
+      keyof typeof enDict.devCache.desc
+    >) {
+      expect(enDict.devCache.desc[key].trim().length).toBeGreaterThan(0);
+      expect(zhDict.devCache.desc[key].trim().length).toBeGreaterThan(0);
+    }
   });
 
   it("resolves explicit locales cleanly", () => {

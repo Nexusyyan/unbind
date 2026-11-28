@@ -32,14 +32,17 @@ import type {
   LeftoverKind,
   LockingProcessInfo,
   RunningProcessInfo,
+  SystemStatus,
 } from "../types";
 import { formatBytes } from "../utils/format";
 import { formatLeftoverReason } from "../utils/leftoverReason";
+import { isMacPlatform, resolveCapabilities } from "../utils/platform";
 
 type WizardStage = "prepare" | "uninstalling" | "scanning" | "review" | "cleaning" | "done";
 
 interface UninstallWizardModalProps {
   dict: Dict;
+  status: SystemStatus | null;
   app: InstalledApp;
   initialQuiet: boolean;
   skipNative?: boolean;
@@ -52,6 +55,7 @@ interface UninstallWizardModalProps {
 
 export function UninstallWizardModal({
   dict,
+  status,
   app,
   initialQuiet,
   skipNative = false,
@@ -61,6 +65,10 @@ export function UninstallWizardModal({
   onStatusRefresh,
   onNotify,
 }: UninstallWizardModalProps) {
+  const isMac = isMacPlatform(status);
+  const capabilities = resolveCapabilities(status);
+  const revealDirLabel = isMac ? dict.common.revealInFinder : dict.common.openDir;
+
   const [stage, setStage] = useState<WizardStage>(
     preloadedLeftovers ? "review" : skipNative ? "scanning" : "prepare",
   );
@@ -68,8 +76,8 @@ export function UninstallWizardModal({
   const [options, setOptions] = useState<CleanupOptions>({
     useRecycleBin: settings.useRecycleBin,
     backupRegistry: settings.autoBackupRegistry,
-    createRestorePoint: settings.createRestorePoint,
-    scheduleRebootOnLock: true,
+    createRestorePoint: capabilities.hasRestorePoints ? settings.createRestorePoint : false,
+    scheduleRebootOnLock: capabilities.hasRestorePoints,
     terminateLockingProcesses: false,
   });
 
@@ -178,7 +186,12 @@ export function UninstallWizardModal({
       .filter(
         (i) =>
           selectedIds.has(i.id) &&
-          (i.kind === "directory" || i.kind === "file" || i.kind === "shortcut"),
+          (i.kind === "directory" ||
+            i.kind === "file" ||
+            i.kind === "shortcut" ||
+            i.kind === "preferencePlist" ||
+            i.kind === "launchAgent" ||
+            i.kind === "launchDaemon"),
       )
       .map((i) => i.path);
     if (fsPaths.length === 0) return;
@@ -236,13 +249,22 @@ export function UninstallWizardModal({
   const grouped = useMemo(() => {
     const map: Record<string, LeftoverItem[]> = {
       registry: [],
+      preferences: [],
       filesystem: [],
       shortcuts: [],
+      launchAgents: [],
+      launchDaemons: [],
       services: [],
     };
     for (const item of filteredLeftovers) {
       if (item.kind === "registryKey" || item.kind === "registryValue") {
         map.registry.push(item);
+      } else if (item.kind === "preferencePlist") {
+        map.preferences.push(item);
+      } else if (item.kind === "launchAgent") {
+        map.launchAgents.push(item);
+      } else if (item.kind === "launchDaemon") {
+        map.launchDaemons.push(item);
       } else if (item.kind === "shortcut") {
         map.shortcuts.push(item);
       } else if (item.kind === "service" || item.kind === "scheduledTask") {
@@ -321,6 +343,9 @@ export function UninstallWizardModal({
   const groupMeta: Array<[string, string, typeof Database]> = [
     ["registry", dict.wizard.groupRegistry, Database],
     ["filesystem", dict.wizard.groupFilesystem, Folder],
+    ["preferences", dict.wizard.groupPreferences, FileText],
+    ["launchAgents", dict.wizard.groupLaunchAgents, Wrench],
+    ["launchDaemons", dict.wizard.groupLaunchDaemons, Wrench],
     ["shortcuts", dict.wizard.groupShortcuts, Link2],
     ["services", dict.wizard.groupServices, Wrench],
   ];
@@ -384,7 +409,9 @@ export function UninstallWizardModal({
 
           {stage === "prepare" && (
             <div className="space-y-4">
-              <p className="text-[13px] text-[var(--text-secondary)]">{dict.wizard.confirmDesc}</p>
+              <p className="text-[13px] text-[var(--text-secondary)]">
+                {isMac ? dict.wizard.confirmDescMac : dict.wizard.confirmDesc}
+              </p>
 
               {/* Pre-uninstall running process warning */}
               {runningProcs.length > 0 && (
@@ -432,6 +459,11 @@ export function UninstallWizardModal({
                     </span>
                   )}
                 </div>
+                {app.bundleId && (
+                  <div className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                    {app.bundleId}
+                  </div>
+                )}
                 {app.installLocation && (
                   <div className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
                     {app.installLocation}
@@ -445,23 +477,27 @@ export function UninstallWizardModal({
                 <CheckOption
                   checked={options.useRecycleBin}
                   onChange={(v) => setOptions((o) => ({ ...o, useRecycleBin: v }))}
-                  label={dict.wizard.useRecycleBin}
+                  label={isMac ? dict.wizard.useTrashMac : dict.wizard.useRecycleBin}
                 />
                 <CheckOption
                   checked={options.backupRegistry}
                   onChange={(v) => setOptions((o) => ({ ...o, backupRegistry: v }))}
-                  label={dict.wizard.backupRegistry}
+                  label={isMac ? dict.wizard.backupPlistMac : dict.wizard.backupRegistry}
                 />
-                <CheckOption
-                  checked={options.scheduleRebootOnLock}
-                  onChange={(v) => setOptions((o) => ({ ...o, scheduleRebootOnLock: v }))}
-                  label={dict.wizard.rebootOnLock}
-                />
-                <CheckOption
-                  checked={options.createRestorePoint}
-                  onChange={(v) => setOptions((o) => ({ ...o, createRestorePoint: v }))}
-                  label={dict.wizard.createRestorePoint}
-                />
+                {capabilities.hasRestorePoints && (
+                  <>
+                    <CheckOption
+                      checked={options.scheduleRebootOnLock}
+                      onChange={(v) => setOptions((o) => ({ ...o, scheduleRebootOnLock: v }))}
+                      label={dict.wizard.rebootOnLock}
+                    />
+                    <CheckOption
+                      checked={options.createRestorePoint}
+                      onChange={(v) => setOptions((o) => ({ ...o, createRestorePoint: v }))}
+                      label={dict.wizard.createRestorePoint}
+                    />
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -473,10 +509,10 @@ export function UninstallWizardModal({
                 strokeWidth={1.5}
               />
               <div className="mt-4 text-[14px] font-medium text-[var(--text-primary)]">
-                {dict.wizard.runningVendor}
+                {isMac ? dict.wizard.runningVendorMac : dict.wizard.runningVendor}
               </div>
               <p className="mt-1.5 max-w-md text-[12.5px] text-[var(--text-secondary)]">
-                {dict.wizard.waitingTree}
+                {isMac ? dict.wizard.waitingTreeMac : dict.wizard.waitingTree}
               </p>
             </div>
           )}
@@ -488,7 +524,7 @@ export function UninstallWizardModal({
                 strokeWidth={1.5}
               />
               <div className="mt-4 text-[14px] font-medium text-[var(--text-primary)]">
-                {dict.wizard.scanningLeftovers}
+                {isMac ? dict.wizard.scanningLeftoversMac : dict.wizard.scanningLeftovers}
               </div>
               {vendorMsg && (
                 <p className="mt-1.5 text-[12px] text-[var(--text-secondary)]">{vendorMsg}</p>
@@ -508,7 +544,7 @@ export function UninstallWizardModal({
                     {dict.wizard.noLeftoversTitle}
                   </div>
                   <p className="mt-1 max-w-md text-[12.5px] text-[var(--text-secondary)]">
-                    {dict.wizard.noLeftoversDesc}
+                    {isMac ? dict.wizard.noLeftoversDescMac : dict.wizard.noLeftoversDesc}
                   </p>
                 </div>
               ) : (
@@ -621,12 +657,12 @@ export function UninstallWizardModal({
                       <CheckOption
                         checked={options.useRecycleBin}
                         onChange={(v) => setOptions((o) => ({ ...o, useRecycleBin: v }))}
-                        label={dict.wizard.useRecycleBin}
+                        label={isMac ? dict.wizard.useTrashMac : dict.wizard.useRecycleBin}
                       />
                       <CheckOption
                         checked={options.backupRegistry}
                         onChange={(v) => setOptions((o) => ({ ...o, backupRegistry: v }))}
-                        label={dict.wizard.backupRegistry}
+                        label={isMac ? dict.wizard.backupPlistMac : dict.wizard.backupRegistry}
                       />
                     </div>
                   )}
@@ -692,11 +728,15 @@ export function UninstallWizardModal({
                                 const isFs =
                                   item.kind === "directory" ||
                                   item.kind === "file" ||
-                                  item.kind === "shortcut";
+                                  item.kind === "shortcut" ||
+                                  item.kind === "preferencePlist" ||
+                                  item.kind === "launchAgent" ||
+                                  item.kind === "launchDaemon";
                                 const isReg =
-                                  item.kind === "registryKey" ||
-                                  item.kind === "registryValue" ||
-                                  item.kind === "service";
+                                  capabilities.hasRegistry &&
+                                  (item.kind === "registryKey" ||
+                                    item.kind === "registryValue" ||
+                                    item.kind === "service");
 
                                 return (
                                   <div
@@ -750,19 +790,19 @@ export function UninstallWizardModal({
                                           {formatBytes(item.sizeBytes)}
                                         </span>
                                       )}
-                                      <div className="flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                                      <div className="flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
                                         {isFs && (
                                           <button
                                             type="button"
-                                            title={dict.common.openDir}
-                                            aria-label={dict.common.openDir}
+                                            title={revealDirLabel}
+                                            aria-label={revealDirLabel}
                                             onClick={() =>
                                               api
                                                 .openPathInExplorer(item.path)
                                                 .catch((e) =>
                                                   onNotify?.(
                                                     "error",
-                                                    dict.common.openDir,
+                                                    revealDirLabel,
                                                     String(e),
                                                   ),
                                                 )
@@ -858,7 +898,7 @@ export function UninstallWizardModal({
                   </div>
                   {report.regBackupPath && (
                     <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                      {dict.wizard.regBackupSaved}{" "}
+                      {isMac ? dict.wizard.plistBackupSaved : dict.wizard.regBackupSaved}{" "}
                       <span className="font-mono text-[var(--text-primary)]">
                         {report.regBackupPath}
                       </span>
@@ -867,7 +907,11 @@ export function UninstallWizardModal({
                 </div>
               </div>
 
-              <div className="grid grid-cols-4 gap-2.5">
+              <div
+                className={`grid gap-2.5 ${
+                  capabilities.hasRestorePoints ? "grid-cols-4" : "grid-cols-3"
+                }`}
+              >
                 <StatBox
                   label={dict.wizard.succeeded}
                   value={String(report.succeeded)}
@@ -878,11 +922,13 @@ export function UninstallWizardModal({
                   value={String(report.failed)}
                   tone={report.failed > 0 ? "danger" : "neutral"}
                 />
-                <StatBox
-                  label={dict.wizard.rebootScheduled}
-                  value={String(report.scheduledForReboot)}
-                  tone={report.scheduledForReboot > 0 ? "warning" : "neutral"}
-                />
+                {capabilities.hasRestorePoints && (
+                  <StatBox
+                    label={dict.wizard.rebootScheduled}
+                    value={String(report.scheduledForReboot)}
+                    tone={report.scheduledForReboot > 0 ? "warning" : "neutral"}
+                  />
+                )}
                 <StatBox
                   label={dict.wizard.freed}
                   value={formatBytes(report.freedBytes)}
@@ -921,7 +967,7 @@ export function UninstallWizardModal({
 
         <div className="flex items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-6 py-3.5">
           <div>
-            {stage === "prepare" && app.kind !== "storeApp" && (
+            {stage === "prepare" && (app.kind !== "storeApp" || isMac) && (
               <button type="button" onClick={runScan} className="ui-btn-ghost h-8 text-[12px]">
                 {dict.wizard.skipToScan}
               </button>
@@ -1063,12 +1109,15 @@ function KindIcon({ kind }: { kind: LeftoverKind }) {
       );
     case "service":
     case "scheduledTask":
+    case "launchAgent":
+    case "launchDaemon":
       return (
         <Wrench
           className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
           strokeWidth={1.5}
         />
       );
+    case "preferencePlist":
     default:
       return (
         <FileText

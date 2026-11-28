@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  FileText,
   FolderOpen,
   KeyRound,
   Power,
@@ -10,11 +11,13 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import type { Dict } from "../i18n";
-import type { StartupItem, StartupSource } from "../types";
+import type { StartupItem, StartupSource, SystemStatus } from "../types";
+import { isMacPlatform, resolveCapabilities } from "../utils/platform";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface StartupManagerViewProps {
   dict: Dict;
+  status: SystemStatus | null;
   items: StartupItem[];
   loading: boolean;
   embedded?: boolean;
@@ -40,17 +43,28 @@ function sourceLabel(source: StartupSource, dict: Dict): string {
       return dict.startup.sourceFolderCommon;
     case "scheduledTask":
       return dict.startup.sourceScheduledTask;
+    case "macLaunchAgentUser":
+      return dict.startup.sourceMacLaunchAgentUser;
+    case "macLaunchAgentGlobal":
+      return dict.startup.sourceMacLaunchAgentGlobal;
+    case "macLaunchDaemon":
+      return dict.startup.sourceMacLaunchDaemon;
   }
 }
 
 export function StartupManagerView({
   dict,
+  status,
   items,
   loading,
   embedded = false,
   onRefresh,
   onNotify,
 }: StartupManagerViewProps) {
+  const isMac = isMacPlatform(status);
+  const capabilities = resolveCapabilities(status);
+  const revealDirLabel = isMac ? dict.common.revealInFinder : dict.common.openDir;
+
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<StartupFilter>("all");
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -137,7 +151,7 @@ export function StartupManagerView({
                 {dict.startup.title}
               </h1>
               <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-                {dict.startup.subtitle}
+                {isMac ? dict.startup.subtitleMac : dict.startup.subtitle}
               </p>
             </div>
             <button
@@ -166,7 +180,9 @@ export function StartupManagerView({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={dict.startup.searchPlaceholder}
+              placeholder={
+                isMac ? dict.startup.searchPlaceholderMac : dict.startup.searchPlaceholder
+              }
               className="h-full w-full bg-transparent pr-8 pl-9.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none"
             />
             {query && (
@@ -222,7 +238,7 @@ export function StartupManagerView({
       </div>
 
       {/* Borderless Table Header */}
-      <div className="grid grid-cols-[210px_136px_1fr_84px_108px] items-center gap-3 border-b border-[var(--border-hairline)] py-2 pr-[30px] pl-6 text-[11.5px] font-medium text-[var(--text-tertiary)] select-none">
+      <div className="grid grid-cols-[210px_148px_1fr_84px_108px] items-center gap-3 border-b border-[var(--border-hairline)] py-2 pr-[30px] pl-6 text-[11.5px] font-medium text-[var(--text-tertiary)] select-none">
         <div>{dict.startup.colName}</div>
         <div>{dict.startup.colSource}</div>
         <div>{dict.startup.colCommand}</div>
@@ -243,11 +259,12 @@ export function StartupManagerView({
           <div className="space-y-0.5">
             {visible.map((item) => {
               const isBusy = busyId === item.id;
-              const isReg = item.source.startsWith("registry");
+              const isReg = capabilities.hasRegistry && item.source.startsWith("registry");
+              const isMacLaunch = item.source.startsWith("macLaunch");
               return (
                 <div
                   key={item.id}
-                  className="group grid grid-cols-[210px_136px_1fr_84px_108px] items-center gap-3 rounded-[10px] px-3 py-2.5 transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                  className="group grid grid-cols-[210px_148px_1fr_84px_108px] items-center gap-3 rounded-[10px] px-3 py-2.5 transition-colors duration-150 hover:bg-[var(--bg-hover)]"
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
@@ -311,11 +328,29 @@ export function StartupManagerView({
                             onNotify("error", item.name, String(e)),
                           )
                         }
-                        title={dict.common.openDir}
-                        aria-label={dict.common.openDir}
+                        title={revealDirLabel}
+                        aria-label={revealDirLabel}
                         className="ui-btn-ghost h-7 w-7 p-0"
                       >
                         <FolderOpen
+                          className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
+                          strokeWidth={1.5}
+                        />
+                      </button>
+                    )}
+                    {isMacLaunch && item.location && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          api.openPathInExplorer(item.location).catch((e) =>
+                            onNotify("error", item.name, String(e)),
+                          )
+                        }
+                        title={dict.startup.revealPlist}
+                        aria-label={dict.startup.revealPlist}
+                        className="ui-btn-ghost h-7 w-7 p-0"
+                      >
+                        <FileText
                           className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
                           strokeWidth={1.5}
                         />
@@ -360,7 +395,7 @@ export function StartupManagerView({
       {pendingDelete && (
         <ConfirmDialog
           title={dict.startup.deleteConfirmTitle}
-          description={dict.startup.deleteConfirm}
+          description={isMac ? dict.startup.deleteConfirmMac : dict.startup.deleteConfirm}
           detail={`${pendingDelete.name}\n${pendingDelete.location}`}
           confirmLabel={dict.common.delete}
           cancelLabel={dict.common.cancel}

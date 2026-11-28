@@ -3,12 +3,15 @@ import { getDict } from "../i18n";
 import {
   computeFilterCounts,
   filterAndSortApps,
+  filterDevCacheItems,
+  formatArchLabel,
   formatBytes,
+  formatInactiveDays,
   formatSizeKb,
   isRecentDate,
 } from "./format";
 import { formatLeftoverReason } from "./leftoverReason";
-import type { InstalledApp, LeftoverItem } from "../types";
+import type { DevCacheItem, InstalledApp, LeftoverItem } from "../types";
 
 const sampleApps: InstalledApp[] = [
   {
@@ -69,14 +72,145 @@ const sampleApps: InstalledApp[] = [
     packageManager: "none",
     sizeMeasured: true,
   },
+  {
+    id: "3",
+    name: "Xcode",
+    publisher: "Apple Inc.",
+    version: "16.2",
+    installDate: "2026-11-01",
+    estimatedSizeKb: 10_000_000,
+    installLocation: "/Applications/Xcode.app",
+    uninstallString: "",
+    quietUninstallString: "",
+    displayIcon: "",
+    urlInfoAbout: "",
+    registryKey: "",
+    registryHive: "",
+    registryView: "",
+    productCode: "",
+    packageFullName: "",
+    packageFamilyName: "",
+    bundleId: "com.apple.dt.Xcode",
+    caskToken: "",
+    kind: "storeApp",
+    scope: "machine",
+    arch: "universal",
+    isSystemComponent: false,
+    isWindowsUpdate: false,
+    isValidEntry: true,
+    hasUninstaller: true,
+    trackedTraceId: null,
+    packageManager: "none",
+    sizeMeasured: true,
+  },
+  {
+    id: "4",
+    name: "Raycast",
+    publisher: "Raycast Technologies",
+    version: "1.87.0",
+    installDate: "2026-11-22",
+    estimatedSizeKb: 140_000,
+    installLocation: "/Applications/Raycast.app",
+    uninstallString: "",
+    quietUninstallString: "",
+    displayIcon: "",
+    urlInfoAbout: "",
+    registryKey: "",
+    registryHive: "",
+    registryView: "",
+    productCode: "",
+    packageFullName: "",
+    packageFamilyName: "",
+    bundleId: "com.raycast.macos",
+    caskToken: "raycast",
+    kind: "macApp",
+    scope: "machine",
+    arch: "universal",
+    isSystemComponent: false,
+    isWindowsUpdate: false,
+    isValidEntry: true,
+    hasUninstaller: true,
+    trackedTraceId: null,
+    packageManager: "homebrew",
+    sizeMeasured: true,
+  },
+];
+
+const sampleDevCaches: DevCacheItem[] = [
+  {
+    id: "global:cargo",
+    name: "Cargo Registry Cache",
+    ecosystem: "Rust",
+    category: "packageManagers",
+    source: "global",
+    safety: "safe",
+    path: "/Users/dev/.cargo/registry",
+    projectRoot: null,
+    projectName: null,
+    artifactKind: null,
+    sizeBytes: 1_500_000_000,
+    itemCount: 300,
+    lastModifiedDays: 3,
+    isActiveProject: false,
+    descriptionCode: "cargo_registry_cache",
+    advisoryCommand: null,
+    children: [],
+    selectedByDefault: true,
+    requiresElevation: false,
+  },
+  {
+    id: "ws:old:target",
+    name: "old-cli / target",
+    ecosystem: "Rust",
+    category: "workspaceArtifacts",
+    source: "workspace",
+    safety: "safe",
+    path: "/Users/dev/Workspace/old-cli/target",
+    projectRoot: "/Users/dev/Workspace/old-cli",
+    projectName: "old-cli",
+    artifactKind: "target",
+    sizeBytes: 800_000_000,
+    itemCount: 900,
+    lastModifiedDays: 95,
+    isActiveProject: false,
+    descriptionCode: "workspace_artifact",
+    advisoryCommand: null,
+    children: [],
+    selectedByDefault: true,
+    requiresElevation: false,
+  },
+  {
+    id: "ws:active:target",
+    name: "unbind / target",
+    ecosystem: "Rust",
+    category: "workspaceArtifacts",
+    source: "workspace",
+    safety: "review",
+    path: "/Users/dev/Workspace/unbind/target",
+    projectRoot: "/Users/dev/Workspace/unbind",
+    projectName: "unbind",
+    artifactKind: "target",
+    sizeBytes: 300_000_000,
+    itemCount: 400,
+    lastModifiedDays: 1,
+    isActiveProject: true,
+    descriptionCode: "workspace_active_artifact",
+    advisoryCommand: null,
+    children: [],
+    selectedByDefault: false,
+    requiresElevation: false,
+  },
 ];
 
 describe("format utilities", () => {
-  it("formats bytes and kilobytes accurately", () => {
+  it("formats bytes, kilobytes, and architecture labels accurately", () => {
     expect(formatBytes(0)).toBe("-");
     expect(formatBytes(512)).toBe("512 B");
     expect(formatSizeKb(1024)).toBe("1.0 MB");
     expect(formatSizeKb(1024 * 1024 * 2)).toBe("2.0 GB");
+    expect(formatArchLabel("universal")).toBe("Universal");
+    expect(formatArchLabel("arm64")).toBe("ARM64");
+    expect(formatArchLabel("x64")).toBe("x64");
   });
 
   it("detects recent dates within window", () => {
@@ -85,7 +219,7 @@ describe("format utilities", () => {
     expect(isRecentDate("2025-01-10", 30, ref)).toBe(false);
   });
 
-  it("filters and sorts apps with multi-token query and counts", () => {
+  it("filters and sorts apps with multi-token query, counts, and macOS appStore pill", () => {
     const large = filterAndSortApps(sampleApps, {
       storeOnly: false,
       query: "",
@@ -95,7 +229,7 @@ describe("format utilities", () => {
       showSystemComponents: false,
       showWindowsUpdates: false,
     });
-    expect(large).toHaveLength(1);
+    expect(large).toHaveLength(2);
     expect(large[0].id).toBe("2");
 
     const broken = filterAndSortApps(sampleApps, {
@@ -122,30 +256,73 @@ describe("format utilities", () => {
     expect(multiToken).toHaveLength(1);
     expect(multiToken[0].id).toBe("1");
 
-    const counts = computeFilterCounts(sampleApps, {
+    const bundleQuery = filterAndSortApps(sampleApps, {
       storeOnly: false,
-      query: "",
-      showSystemComponents: false,
-      showWindowsUpdates: false,
-      updatableAppIds: new Set(["1"]),
-    });
-    expect(counts.all).toBe(2);
-    expect(counts.updatable).toBe(1);
-    expect(counts.large).toBe(1);
-    expect(counts.broken).toBe(1);
-
-    const updatable = filterAndSortApps(sampleApps, {
-      storeOnly: false,
-      query: "",
-      filterMode: "updatable",
+      includeStoreInApps: true,
+      query: "com.apple.dt.xcode",
+      filterMode: "all",
       sortField: "name",
       sortDesc: false,
       showSystemComponents: false,
       showWindowsUpdates: false,
-      updatableAppIds: new Set(["1"]),
     });
-    expect(updatable).toHaveLength(1);
-    expect(updatable[0].id).toBe("1");
+    expect(bundleQuery).toHaveLength(1);
+    expect(bundleQuery[0].id).toBe("3");
+
+    const macCounts = computeFilterCounts(sampleApps, {
+      storeOnly: false,
+      includeStoreInApps: true,
+      query: "",
+      showSystemComponents: false,
+      showWindowsUpdates: false,
+      updatableAppIds: new Set(["1", "4"]),
+    });
+    expect(macCounts.all).toBe(4);
+    expect(macCounts.appStore).toBe(1);
+    expect(macCounts.updatable).toBe(2);
+
+    const appStoreOnly = filterAndSortApps(sampleApps, {
+      storeOnly: false,
+      includeStoreInApps: true,
+      query: "",
+      filterMode: "appStore",
+      sortField: "name",
+      sortDesc: false,
+      showSystemComponents: false,
+      showWindowsUpdates: false,
+    });
+    expect(appStoreOnly).toHaveLength(1);
+    expect(appStoreOnly[0].id).toBe("3");
+  });
+
+  it("filters developer caches by mode, staleness, size, safety, and query", () => {
+    const stale90 = filterDevCacheItems(sampleDevCaches, {
+      mode: "workspace",
+      filter: "stale90",
+      query: "",
+    });
+    expect(stale90).toHaveLength(1);
+    expect(stale90[0].id).toBe("ws:old:target");
+
+    const safeOnly = filterDevCacheItems(sampleDevCaches, {
+      mode: "all",
+      filter: "safe",
+      query: "",
+    });
+    expect(safeOnly.map((i) => i.id)).toEqual(["global:cargo", "ws:old:target"]);
+
+    const large = filterDevCacheItems(sampleDevCaches, {
+      mode: "all",
+      filter: "large",
+      query: "rust",
+    });
+    expect(large.map((i) => i.id)).toEqual(["global:cargo", "ws:old:target"]);
+
+    const labels = { today: "Today", daysAgo: "{days}d ago", monthsAgo: "{months}mo ago" };
+    expect(formatInactiveDays(null, labels)).toBe("-");
+    expect(formatInactiveDays(0, labels)).toBe("Today");
+    expect(formatInactiveDays(12, labels)).toBe("12d ago");
+    expect(formatInactiveDays(95, labels)).toBe("3mo ago");
   });
 
   it("localizes structured leftover reason codes in both locales", () => {
@@ -167,5 +344,21 @@ describe("format utilities", () => {
     expect(formatLeftoverReason(sample, en)).toContain("DemoSvc");
     expect(formatLeftoverReason(sample, zh)).toContain("DemoSvc");
     expect(formatLeftoverReason(sample, zh)).not.toBe("Fallback reason");
+
+    const macSample: LeftoverItem = {
+      id: "l2",
+      kind: "launchAgent",
+      path: "/Users/dev/Library/LaunchAgents/com.example.helper.plist",
+      valueName: null,
+      sizeBytes: 1024,
+      confidence: "high",
+      reason: "Fallback",
+      reasonCode: "macos_launch_agent",
+      reasonParam: "com.example.helper.plist",
+      selectedByDefault: true,
+      requiresElevation: false,
+    };
+    expect(formatLeftoverReason(macSample, en)).toContain("com.example.helper.plist");
+    expect(formatLeftoverReason(macSample, zh)).toContain("com.example.helper.plist");
   });
 });

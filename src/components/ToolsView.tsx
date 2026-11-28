@@ -1,11 +1,13 @@
 import { Package, Power } from "lucide-react";
 import type { Dict } from "../i18n";
-import type { PortableApp, StartupItem, ToolsSubTab } from "../types";
+import type { PortableApp, StartupItem, SystemStatus, ToolsSubTab } from "../types";
+import { isMacPlatform } from "../utils/platform";
 import { PortableAppsView } from "./PortableAppsView";
 import { StartupManagerView } from "./StartupManagerView";
 
 interface ToolsViewProps {
   dict: Dict;
+  status: SystemStatus | null;
   subTab: ToolsSubTab;
   onChangeSubTab: (tab: ToolsSubTab) => void;
   startupItems: StartupItem[];
@@ -24,6 +26,7 @@ interface ToolsViewProps {
 
 export function ToolsView({
   dict,
+  status,
   subTab,
   onChangeSubTab,
   startupItems,
@@ -39,6 +42,7 @@ export function ToolsView({
   onDeepRemovePortable,
   onNotify,
 }: ToolsViewProps) {
+  const isMac = isMacPlatform(status);
   const enabledStartupCount = startupItems.filter((s) => s.enabled).length;
 
   return (
@@ -50,7 +54,7 @@ export function ToolsView({
             {dict.tools.title}
           </h1>
           <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-            {dict.tools.subtitle}
+            {isMac ? dict.tools.subtitleMac : dict.tools.subtitle}
           </p>
         </div>
 
@@ -65,7 +69,7 @@ export function ToolsView({
             }`}
           >
             <Power className="h-3.5 w-3.5" strokeWidth={1.5} />
-            <span>{dict.tools.tabStartup}</span>
+            <span>{isMac ? dict.tools.tabStartupMac : dict.tools.tabStartup}</span>
             <span className="num-tabular text-[11.5px] text-[var(--text-tertiary)]">
               {enabledStartupCount}
             </span>
@@ -81,7 +85,7 @@ export function ToolsView({
             }`}
           >
             <Package className="h-3.5 w-3.5" strokeWidth={1.5} />
-            <span>{dict.tools.tabPortable}</span>
+            <span>{isMac ? dict.tools.tabPortableMac : dict.tools.tabPortable}</span>
             <span className="num-tabular text-[11.5px] text-[var(--text-tertiary)]">
               {portableApps.length}
             </span>
@@ -92,6 +96,7 @@ export function ToolsView({
       {subTab === "startup" ? (
         <StartupManagerView
           dict={dict}
+          status={status}
           items={startupItems}
           loading={startupLoading}
           embedded
@@ -101,6 +106,7 @@ export function ToolsView({
       ) : (
         <PortableAppsView
           dict={dict}
+          status={status}
           roots={portableRoots}
           apps={portableApps}
           loading={portableLoading}

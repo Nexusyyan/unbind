@@ -5,6 +5,7 @@ import { api, isTauriRuntime } from "./api/client";
 import { AppListView } from "./components/AppListView";
 import { BackupsView } from "./components/BackupsView";
 import { BatchUninstallModal } from "./components/BatchUninstallModal";
+import { DevCacheView } from "./components/DevCacheView";
 import { DropActionModal } from "./components/DropActionModal";
 import { ForceUninstallModal } from "./components/ForceUninstallModal";
 import { InstallTrackerView } from "./components/InstallTrackerView";
@@ -21,6 +22,8 @@ import type {
   AppSettings,
   BackupEntry,
   CliAction,
+  DevCacheScanProgress,
+  DevCacheScanResult,
   ExportFormat,
   InstallTrace,
   InstalledApp,
@@ -38,6 +41,7 @@ import type {
   UpdateProgressEvent,
   WingetUpdateInfo,
 } from "./types";
+import { isMacPlatform, resolveCapabilities } from "./utils/platform";
 
 const DEFAULT_SETTINGS: AppSettings = {
   portableMode: false,
@@ -51,6 +55,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
   customTrackRoots: [],
   portableAppRoots: [],
+  devWorkspaceRoots: [],
   defaultTrackMode: "hybridSnapshot",
   closeToTray: false,
   autoCheckUpdates: true,
@@ -77,8 +82,12 @@ const DEFAULT_LIST_STATE: AppListViewState = {
   sortDesc: false,
 };
 
-function isInstallerFilePath(path: string): boolean {
-  return /\.(exe|msi|msix)$/i.test(path.trim());
+function isInstallerFilePath(path: string, isMac: boolean): boolean {
+  const trimmed = path.trim();
+  if (isMac) {
+    return /\.(dmg|pkg)$/i.test(trimmed);
+  }
+  return /\.(exe|msi|msix)$/i.test(trimmed);
 }
 
 export function App() {
@@ -95,6 +104,10 @@ export function App() {
   const [resolvingSizes, setResolvingSizes] = useState(false);
   const [icons, setIcons] = useState<Record<string, string>>({});
   const pendingIconIdsRef = useRef<Set<string>>(new Set());
+
+  const [devCacheResult, setDevCacheResult] = useState<DevCacheScanResult | null>(null);
+  const [devCacheScanning, setDevCacheScanning] = useState(false);
+  const [devCacheProgress, setDevCacheProgress] = useState<DevCacheScanProgress | null>(null);
 
   const [startupItems, setStartupItems] = useState<StartupItem[]>([]);
   const [startupLoading, setStartupLoading] = useState(false);
@@ -145,6 +158,13 @@ export function App() {
     quiet: boolean;
   } | null>(null);
 
+  const isMac = useMemo(() => isMacPlatform(status), [status]);
+  const capabilities = useMemo(() => resolveCapabilities(status), [status]);
+  const isMacRef = useRef(isMac);
+  isMacRef.current = isMac;
+  const capabilitiesRef = useRef(capabilities);
+  capabilitiesRef.current = capabilities;
+
   const locale = useMemo(() => resolveLocale(settings.language), [settings.language]);
   const dict = useMemo(() => getDict(locale), [locale]);
   const dictRef = useRef(dict);
@@ -160,6 +180,13 @@ export function App() {
     },
     [],
   );
+
+  // Redirect away from separate "store" tab if platform does not have one (macOS)
+  useEffect(() => {
+    if (!capabilities.hasSeparateStoreTab && activeTab === "store") {
+      setActiveTab("apps");
+    }
+  }, [capabilities.hasSeparateStoreTab, activeTab]);
 
   // Apply Dark / Light / System theme class to <html>
   useEffect(() => {
@@ -228,31 +255,34 @@ export function App() {
     }
   }, [notify]);
 
-  const refreshPortableApps = useCallback(async (roots: string[]) => {
-    if (!roots || roots.length === 0) {
-      setPortableApps([]);
-      setPortableIcons({});
-      return;
-    }
-    setPortableLoading(true);
-    try {
-      const list = await api.listPortableApps(roots);
-      setPortableApps(list);
-      if (list.length > 0 && isTauriRuntime()) {
-        const ids = list.map((p) => p.id);
-        void api
-          .getPortableAppIcons(ids)
-          .then((map) => setPortableIcons(map))
-          .catch(() => {});
-      } else {
+  const refreshPortableApps = useCallback(
+    async (roots: string[]) => {
+      if (!roots || roots.length === 0) {
+        setPortableApps([]);
         setPortableIcons({});
+        return;
       }
-    } catch (err) {
-      notify("error", dictRef.current.portable.title, String(err));
-    } finally {
-      setPortableLoading(false);
-    }
-  }, [notify]);
+      setPortableLoading(true);
+      try {
+        const list = await api.listPortableApps(roots);
+        setPortableApps(list);
+        if (list.length > 0 && isTauriRuntime()) {
+          const ids = list.map((p) => p.id);
+          void api
+            .getPortableAppIcons(ids)
+            .then((map) => setPortableIcons(map))
+            .catch(() => {});
+        } else {
+          setPortableIcons({});
+        }
+      } catch (err) {
+        notify("error", dictRef.current.portable.title, String(err));
+      } finally {
+        setPortableLoading(false);
+      }
+    },
+    [notify],
+  );
 
   const refreshTracker = useCallback(async () => {
     try {
@@ -277,6 +307,35 @@ export function App() {
       setLogs(l);
     } catch {
       // Ignore
+    }
+  }, []);
+
+  const handleScanDevCaches = useCallback(
+    async (rootsOverride?: string[]) => {
+      const roots = rootsOverride ?? settings.devWorkspaceRoots ?? [];
+      setDevCacheScanning(true);
+      setDevCacheProgress(null);
+      try {
+        const res = await api.scanDevCaches(roots.length > 0, roots);
+        setDevCacheResult(res);
+        if (res.cancelled) {
+          notify("info", dictRef.current.devCache.scanCancelledToast);
+        }
+      } catch (err) {
+        notify("error", dictRef.current.devCache.title, String(err));
+      } finally {
+        setDevCacheScanning(false);
+        setDevCacheProgress(null);
+      }
+    },
+    [settings.devWorkspaceRoots, notify],
+  );
+
+  const handleCancelDevCacheScan = useCallback(async () => {
+    try {
+      await api.cancelDevCacheScan();
+    } catch {
+      // Ignore cancel race
     }
   }, []);
 
@@ -428,6 +487,21 @@ export function App() {
     };
   }, []);
 
+  // Subscribe to Developer Cache streaming progress events (works in both Tauri and preview)
+  useEffect(() => {
+    let unsub: (() => void) | undefined;
+    void api
+      .subscribeDevCacheProgress((ev) => {
+        setDevCacheProgress(ev);
+      })
+      .then((fn) => {
+        unsub = fn;
+      });
+    return () => {
+      if (unsub) unsub();
+    };
+  }, []);
+
   // Listen to backend streaming events (async real sizes, installer exit, single-instance CLI)
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -477,6 +551,7 @@ export function App() {
         setForceModalState({});
       } else if (
         target === "apps" ||
+        target === "devcache" ||
         target === "tools" ||
         target === "tracker" ||
         target === "settings"
@@ -496,7 +571,7 @@ export function App() {
     };
   }, [notify, handleCliAction]);
 
-  // Listen for native OS drag-and-drop (smart routing for installers vs folders/shortcuts)
+  // Listen for native OS drag-and-drop (smart routing for installers vs folders/shortcuts/.app)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
@@ -510,7 +585,7 @@ export function App() {
           setDragHover(false);
           const dropped = event.payload.paths?.[0];
           if (dropped) {
-            if (isInstallerFilePath(dropped)) {
+            if (isInstallerFilePath(dropped, isMacRef.current)) {
               setDroppedInstallerPath(dropped);
             } else {
               setForceModalState({ initialPath: dropped });
@@ -552,12 +627,17 @@ export function App() {
     async (next: AppSettings, silent = false) => {
       try {
         const prevRootsKey = (settings.portableAppRoots ?? []).join("|");
+        const prevDevRootsKey = (settings.devWorkspaceRoots ?? []).join("|");
         const saved = await api.saveSettings(next);
         setSettings(saved);
         await refreshStatus();
         const nextRootsKey = (saved.portableAppRoots ?? []).join("|");
         if (prevRootsKey !== nextRootsKey) {
           void refreshPortableApps(saved.portableAppRoots ?? []);
+        }
+        const nextDevRootsKey = (saved.devWorkspaceRoots ?? []).join("|");
+        if (prevDevRootsKey !== nextDevRootsKey && devCacheResult !== null) {
+          void handleScanDevCaches(saved.devWorkspaceRoots ?? []);
         }
         if (!silent) {
           notify("success", dictRef.current.settings.saved);
@@ -566,7 +646,15 @@ export function App() {
         notify("error", dictRef.current.settings.title, String(err));
       }
     },
-    [settings.portableAppRoots, notify, refreshStatus, refreshPortableApps],
+    [
+      settings.portableAppRoots,
+      settings.devWorkspaceRoots,
+      devCacheResult,
+      notify,
+      refreshStatus,
+      refreshPortableApps,
+      handleScanDevCaches,
+    ],
   );
 
   const handleAddPortableRoot = useCallback(async () => {
@@ -588,6 +676,32 @@ export function App() {
     [settings, handleSaveSettings],
   );
 
+  const handleAddDevWorkspaceRoot = useCallback(async () => {
+    const picked = await api.pickFolder();
+    if (!picked) return;
+    const current = settings.devWorkspaceRoots ?? [];
+    if (current.some((r) => r.toLowerCase() === picked.toLowerCase())) return;
+    const nextRoots = [...current, picked];
+    const shouldScanAfterSave = devCacheResult === null;
+    await handleSaveSettings({ ...settings, devWorkspaceRoots: nextRoots }, true);
+    if (shouldScanAfterSave) {
+      void handleScanDevCaches(nextRoots);
+    }
+  }, [settings, devCacheResult, handleSaveSettings, handleScanDevCaches]);
+
+  const handleRemoveDevWorkspaceRoot = useCallback(
+    async (root: string) => {
+      const current = settings.devWorkspaceRoots ?? [];
+      const nextRoots = current.filter((r) => r !== root);
+      const shouldScanAfterSave = devCacheResult === null;
+      await handleSaveSettings({ ...settings, devWorkspaceRoots: nextRoots }, true);
+      if (shouldScanAfterSave) {
+        void handleScanDevCaches(nextRoots);
+      }
+    },
+    [settings, devCacheResult, handleSaveSettings, handleScanDevCaches],
+  );
+
   const handleDeepRemovePortable = useCallback(
     async (targetPath: string) => {
       try {
@@ -606,15 +720,27 @@ export function App() {
   );
 
   const handleCheckWingetUpdates = useCallback(async () => {
+    const isBrew = capabilitiesRef.current.packageManagerName === "homebrew";
     setCheckingWinget(true);
     try {
       const res = await api.checkWingetUpdates();
       if (!res.available) {
-        notify("warning", dictRef.current.winget.unavailableTitle, res.error ?? dictRef.current.winget.unavailableDesc);
+        notify(
+          "warning",
+          isBrew ? dictRef.current.homebrew.unavailableTitle : dictRef.current.winget.unavailableTitle,
+          res.error ??
+            (isBrew
+              ? dictRef.current.homebrew.unavailableDesc
+              : dictRef.current.winget.unavailableDesc),
+        );
         return;
       }
       if (res.error) {
-        notify("error", dictRef.current.toolbar.checkUpdates, res.error);
+        notify(
+          "error",
+          isBrew ? dictRef.current.toolbar.checkBrewUpdates : dictRef.current.toolbar.checkUpdates,
+          res.error,
+        );
         return;
       }
       const mapped: Record<string, WingetUpdateInfo> = {};
@@ -627,12 +753,28 @@ export function App() {
       setWingetChecked(true);
       const count = Object.keys(mapped).length;
       if (count === 0) {
-        notify("success", dictRef.current.winget.upToDateToast, res.wingetVersion);
+        notify(
+          "success",
+          isBrew ? dictRef.current.homebrew.upToDateToast : dictRef.current.winget.upToDateToast,
+          res.wingetVersion,
+        );
       } else {
-        notify("info", `${count} ${dictRef.current.winget.updatesFoundToast}`, res.wingetVersion);
+        notify(
+          "info",
+          `${count} ${
+            isBrew
+              ? dictRef.current.homebrew.updatesFoundToast
+              : dictRef.current.winget.updatesFoundToast
+          }`,
+          res.wingetVersion,
+        );
       }
     } catch (err) {
-      notify("error", dictRef.current.toolbar.checkUpdates, String(err));
+      notify(
+        "error",
+        isBrew ? dictRef.current.toolbar.checkBrewUpdates : dictRef.current.toolbar.checkUpdates,
+        String(err),
+      );
     } finally {
       setCheckingWinget(false);
     }
@@ -860,9 +1002,12 @@ export function App() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <Sidebar
           dict={dict}
+          status={status}
           activeTab={activeTab}
           onSelectTab={setActiveTab}
           counts={counts}
+          devCacheBytes={devCacheResult?.totalBytes ?? 0}
+          devCacheScanning={devCacheScanning}
           totalSizeKb={counts.totalSizeKb}
           resolvingSizes={resolvingSizes}
         />
@@ -871,9 +1016,10 @@ export function App() {
           {(activeTab === "apps" || activeTab === "store") && (
             <AppListView
               dict={dict}
+              status={status}
               apps={apps}
               loading={appsLoading}
-              storeOnly={activeTab === "store"}
+              storeOnly={activeTab === "store" && capabilities.hasSeparateStoreTab}
               settings={settings}
               viewState={activeTab === "store" ? storeViewState : appsViewState}
               onChangeViewState={activeTab === "store" ? setStoreViewState : setAppsViewState}
@@ -906,9 +1052,30 @@ export function App() {
             />
           )}
 
+          {activeTab === "devcache" && (
+            <DevCacheView
+              dict={dict}
+              status={status}
+              workspaceRoots={settings.devWorkspaceRoots ?? []}
+              defaultUseRecycleBin={settings.useRecycleBin}
+              scanResult={devCacheResult}
+              scanning={devCacheScanning}
+              progress={devCacheProgress}
+              onScan={() => handleScanDevCaches()}
+              onCancelScan={handleCancelDevCacheScan}
+              onAddWorkspaceRoot={handleAddDevWorkspaceRoot}
+              onRemoveWorkspaceRoot={handleRemoveDevWorkspaceRoot}
+              onCleanCompleted={async () => {
+                await Promise.all([handleScanDevCaches(), refreshBackupsAndLogs()]);
+              }}
+              onNotify={notify}
+            />
+          )}
+
           {activeTab === "tools" && (
             <ToolsView
               dict={dict}
+              status={status}
               subTab={toolsSubTab}
               onChangeSubTab={setToolsSubTab}
               startupItems={startupItems}
@@ -929,6 +1096,7 @@ export function App() {
           {activeTab === "tracker" && (
             <InstallTrackerView
               dict={dict}
+              status={status}
               activeSessions={activeTracks}
               traces={traces}
               defaultExtraRoots={settings.customTrackRoots ?? []}
@@ -954,6 +1122,7 @@ export function App() {
           {activeTab === "backups" && (
             <BackupsView
               dict={dict}
+              status={status}
               backups={backups}
               logs={logs}
               onRefresh={refreshBackupsAndLogs}
@@ -990,7 +1159,7 @@ export function App() {
               {dict.force.title}
             </div>
             <div className="mt-1.5 text-[12.5px] text-[var(--text-secondary)]">
-              {dict.appList.dropHint}
+              {isMac ? dict.appList.dropHintMac : dict.appList.dropHint}
             </div>
           </div>
         </div>
@@ -1000,6 +1169,7 @@ export function App() {
       {droppedInstallerPath && (
         <DropActionModal
           dict={dict}
+          status={status}
           path={droppedInstallerPath}
           onClose={() => setDroppedInstallerPath(null)}
           onForceRemove={() => {
@@ -1020,6 +1190,7 @@ export function App() {
       {wizardState && (
         <UninstallWizardModal
           dict={dict}
+          status={status}
           app={wizardState.app}
           initialQuiet={wizardState.quiet}
           skipNative={wizardState.skipNative}
@@ -1043,6 +1214,7 @@ export function App() {
       {forceModalState && (
         <ForceUninstallModal
           dict={dict}
+          status={status}
           initialPath={forceModalState.initialPath}
           onClose={() => setForceModalState(null)}
           onProceedToReview={(targetApp, leftovers) => {

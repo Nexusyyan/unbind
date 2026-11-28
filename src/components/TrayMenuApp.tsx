@@ -4,6 +4,7 @@ import {
   Activity,
   AppWindow,
   Hammer,
+  HardDrive,
   Layers,
   Monitor,
   Moon,
@@ -15,10 +16,11 @@ import {
 import { api, isTauriRuntime } from "../api/client";
 import { getDict, resolveLocale } from "../i18n";
 import type { AppSettings, TraySnapshot } from "../types";
+import { detectFallbackPlatform } from "../utils/platform";
 import { BrandLogo } from "./BrandLogo";
 
 const DEFAULT_SNAPSHOT: TraySnapshot = {
-  appVersion: "0.5.1",
+  appVersion: "0.6.0",
   isElevated: false,
   workerConnected: false,
   portableMode: false,
@@ -39,6 +41,7 @@ export function TrayMenuApp() {
 
   const locale = useMemo(() => resolveLocale(snapshot.language), [snapshot.language]);
   const dict = useMemo(() => getDict(locale), [locale]);
+  const isMac = (snapshot.platform ?? detectFallbackPlatform()) === "macos";
 
   // Keep Dark / Light / System theme synced on <html>
   useEffect(() => {
@@ -188,7 +191,7 @@ export function TrayMenuApp() {
                 <span className="truncate text-[13px] font-medium tracking-[-0.01em] text-[var(--text-primary)]">
                   {dict.appTitle}
                 </span>
-                {snapshot.portableMode && (
+                {!isMac && snapshot.portableMode && (
                   <span className="rounded-full bg-[var(--bg-hover)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--text-secondary)]">
                     {dict.status.portable}
                   </span>
@@ -196,7 +199,7 @@ export function TrayMenuApp() {
               </div>
               {!snapshot.mainWindowVisible && (
                 <div className="text-[10.5px] leading-tight text-[var(--text-tertiary)]">
-                  {dict.tray.hiddenHint}
+                  {isMac ? dict.tray.hiddenHintMac : dict.tray.hiddenHint}
                 </div>
               )}
             </div>
@@ -258,6 +261,18 @@ export function TrayMenuApp() {
                 {snapshot.installedCount}
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => runAction("nav:devcache")}
+            className="tray-item"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <HardDrive className="tray-item-icon" strokeWidth={1.5} />
+              <span className="truncate">{dict.tray.devcache}</span>
+            </span>
           </button>
 
           <button

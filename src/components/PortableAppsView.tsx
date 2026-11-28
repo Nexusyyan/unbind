@@ -15,13 +15,15 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import type { Dict } from "../i18n";
-import type { PortableApp, ShortcutLocation } from "../types";
+import type { PortableApp, ShortcutLocation, SystemStatus } from "../types";
 import { formatBytes } from "../utils/format";
+import { isMacPlatform } from "../utils/platform";
 
 type PortableSortField = "name" | "size" | "modified";
 
 interface PortableAppsViewProps {
   dict: Dict;
+  status: SystemStatus | null;
   roots: string[];
   apps: PortableApp[];
   loading: boolean;
@@ -35,6 +37,7 @@ interface PortableAppsViewProps {
 
 export function PortableAppsView({
   dict,
+  status,
   roots,
   apps,
   loading,
@@ -45,6 +48,8 @@ export function PortableAppsView({
   onDeepRemove,
   onNotify,
 }: PortableAppsViewProps) {
+  const isMac = isMacPlatform(status);
+  const revealDirLabel = isMac ? dict.common.revealInFinder : dict.common.openDir;
   const [query, setQuery] = useState("");
   const [sortField, setSortField] = useState<PortableSortField>("name");
   const [sortDesc, setSortDesc] = useState(false);
@@ -142,10 +147,10 @@ export function PortableAppsView({
           <Package className="h-5 w-5 text-[var(--text-tertiary)]" strokeWidth={1.5} />
         </div>
         <h2 className="mt-4 text-[14.5px] font-medium text-[var(--text-primary)]">
-          {dict.portable.emptyRootsTitle}
+          {isMac ? dict.portable.emptyRootsTitleMac : dict.portable.emptyRootsTitle}
         </h2>
         <p className="mt-1.5 max-w-md text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-          {dict.portable.emptyRootsDesc}
+          {isMac ? dict.portable.emptyRootsDescMac : dict.portable.emptyRootsDesc}
         </p>
         <button
           type="button"
@@ -153,7 +158,7 @@ export function PortableAppsView({
           className="ui-btn-primary mt-5 h-8.5 px-3.5"
         >
           <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.5} />
-          <span>{dict.portable.addRoot}</span>
+          <span>{isMac ? dict.portable.addRootMac : dict.portable.addRoot}</span>
         </button>
       </div>
     );
@@ -195,7 +200,7 @@ export function PortableAppsView({
               className="ui-btn-ghost h-8 px-2.5"
             >
               <FolderPlus className="h-3.5 w-3.5 text-[var(--text-tertiary)]" strokeWidth={1.5} />
-              <span>{dict.portable.addRoot}</span>
+              <span>{isMac ? dict.portable.addRootMac : dict.portable.addRoot}</span>
             </button>
             <button
               type="button"
@@ -223,7 +228,9 @@ export function PortableAppsView({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={dict.portable.searchPlaceholder}
+              placeholder={
+                isMac ? dict.portable.searchPlaceholderMac : dict.portable.searchPlaceholder
+              }
               className="h-full w-full bg-transparent pr-8 pl-9.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none"
             />
             {query && (
@@ -324,10 +331,10 @@ export function PortableAppsView({
               strokeWidth={1.5}
             />
             <div className="mt-2.5 text-[13.5px] font-medium text-[var(--text-primary)]">
-              {dict.portable.emptyScanTitle}
+              {isMac ? dict.portable.emptyScanTitleMac : dict.portable.emptyScanTitle}
             </div>
             <div className="mt-1 text-[12px] text-[var(--text-secondary)]">
-              {dict.portable.emptyScanDesc}
+              {isMac ? dict.portable.emptyScanDescMac : dict.portable.emptyScanDesc}
             </div>
           </div>
         ) : (
@@ -464,7 +471,7 @@ export function PortableAppsView({
                             onClick={() => void handleCreateShortcut(app, "startMenu")}
                             className="flex w-full items-center rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
                           >
-                            {dict.portable.shortcutStartMenu}
+                            {isMac ? dict.portable.shortcutStartMenuMac : dict.portable.shortcutStartMenu}
                           </button>
                         </div>
                       )}
@@ -477,8 +484,8 @@ export function PortableAppsView({
                           .openPathInExplorer(app.isSingleFile ? app.exePath : app.installDir)
                           .catch((e) => onNotify("error", app.name, String(e)))
                       }
-                      title={dict.common.openDir}
-                      aria-label={dict.common.openDir}
+                      title={revealDirLabel}
+                      aria-label={revealDirLabel}
                       className="ui-btn-ghost h-7 w-7 p-0"
                     >
                       <FolderOpen

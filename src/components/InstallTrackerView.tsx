@@ -25,13 +25,16 @@ import type {
   InstallTrace,
   InstalledApp,
   LeftoverItem,
+  SystemStatus,
   TrackMode,
 } from "../types";
 import { formatBytes, formatDateTime } from "../utils/format";
+import { isMacPlatform, resolveCapabilities } from "../utils/platform";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface InstallTrackerViewProps {
   dict: Dict;
+  status: SystemStatus | null;
   activeSessions: ActiveTrackSession[];
   traces: InstallTrace[];
   defaultExtraRoots: string[];
@@ -45,6 +48,7 @@ interface InstallTrackerViewProps {
 
 export function InstallTrackerView({
   dict,
+  status,
   activeSessions,
   traces,
   defaultExtraRoots,
@@ -55,10 +59,16 @@ export function InstallTrackerView({
   onTrackedUninstall,
   onNotify,
 }: InstallTrackerViewProps) {
+  const isMac = isMacPlatform(status);
+  const capabilities = resolveCapabilities(status);
+  const hasEtw = capabilities.hasEtwTracker;
+
   const [appName, setAppName] = useState("");
   const [installerPath, setInstallerPath] = useState("");
   const [extraRoots, setExtraRoots] = useState<string[]>(defaultExtraRoots);
-  const [trackMode, setTrackMode] = useState<TrackMode>(defaultTrackMode);
+  const [trackMode, setTrackMode] = useState<TrackMode>(
+    hasEtw ? defaultTrackMode : "hybridSnapshot",
+  );
   const [launchInstaller, setLaunchInstaller] = useState(true);
   const [starting, setStarting] = useState(false);
   const [finishingId, setFinishingId] = useState<string | null>(null);
@@ -71,8 +81,8 @@ export function InstallTrackerView({
   }, [defaultExtraRoots]);
 
   useEffect(() => {
-    setTrackMode(defaultTrackMode);
-  }, [defaultTrackMode]);
+    setTrackMode(hasEtw ? defaultTrackMode : "hybridSnapshot");
+  }, [defaultTrackMode, hasEtw]);
 
   // Periodically poll live ETW PID/file/registry counters for active ETW sessions.
   const activeEtwIds = activeSessions
@@ -111,20 +121,26 @@ export function InstallTrackerView({
         prefillInstallerPath
           .split(/[\\/]/)
           .pop()
-          ?.replace(/\.(exe|msi|msix|bat)$/i, "") ?? "";
+          ?.replace(/\.(exe|msi|msix|bat|dmg|pkg|app)$/i, "") ?? "";
       if (base) setAppName(base);
       onConsumePrefill?.();
     }
   }, [prefillInstallerPath, onConsumePrefill]);
 
   const handleBrowse = async () => {
-    const picked = await api.pickFile([
-      { name: "Installers", extensions: ["exe", "msi", "msix", "bat"] },
-    ]);
+    const picked = await api.pickFile(
+      isMac
+        ? [{ name: "macOS Installers", extensions: ["dmg", "pkg", "app"] }]
+        : [{ name: "Installers", extensions: ["exe", "msi", "msix", "bat"] }],
+    );
     if (picked) {
       setInstallerPath(picked);
       if (!appName.trim()) {
-        const base = picked.split(/[\\/]/).pop()?.replace(/\.(exe|msi|msix|bat)$/i, "") ?? "";
+        const base =
+          picked
+            .split(/[\\/]/)
+            .pop()
+            ?.replace(/\.(exe|msi|msix|bat|dmg|pkg|app)$/i, "") ?? "";
         setAppName(base);
       }
     }
@@ -137,7 +153,9 @@ export function InstallTrackerView({
     }
   };
 
-  const etwBlocked = trackMode === "etwRealtime" && (!installerPath.trim() || !launchInstaller);
+  const effectiveTrackMode: TrackMode = hasEtw ? trackMode : "hybridSnapshot";
+  const etwBlocked =
+    effectiveTrackMode === "etwRealtime" && (!installerPath.trim() || !launchInstaller);
 
   const handleStart = async () => {
     if (!appName.trim() || etwBlocked) return;
@@ -148,7 +166,7 @@ export function InstallTrackerView({
         installerPath.trim(),
         launchInstaller,
         extraRoots,
-        trackMode,
+        effectiveTrackMode,
       );
       onNotify("success", dict.tracker.activeTitle, appName.trim());
       setAppName("");
@@ -206,9 +224,9 @@ export function InstallTrackerView({
         productCode: "",
         packageFullName: "",
         packageFamilyName: "",
-        kind: "win32",
+        kind: isMac ? "macApp" : "win32",
         scope: "machine",
-        arch: "x64",
+        arch: isMac ? "arm64" : "x64",
         isSystemComponent: false,
         isWindowsUpdate: false,
         isValidEntry: true,
@@ -265,7 +283,7 @@ export function InstallTrackerView({
               {dict.tracker.title}
             </h1>
             <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-              {dict.tracker.subtitle}
+              {isMac ? dict.tracker.subtitleMac : dict.tracker.subtitle}
             </p>
           </div>
           <button
@@ -281,13 +299,13 @@ export function InstallTrackerView({
         {/* Active Sessions Banner */}
         {activeSessions.map((sess) => {
           const stats = liveStats[sess.sessionId];
-          const isEtw = sess.trackMode === "etwRealtime" || Boolean(sess.etwActive);
+          const isEtw = hasEtw && (sess.trackMode === "etwRealtime" || Boolean(sess.etwActive));
           const summaryText = isEtw
             ? dict.tracker.etwStats
                 .replace("{pids}", String(stats?.trackedPidCount ?? sess.trackedPidCount ?? 1))
                 .replace("{files}", String(stats?.capturedFileCount ?? sess.capturedFileCount ?? 0))
                 .replace("{regs}", String(stats?.capturedRegCount ?? sess.capturedRegCount ?? 0))
-            : dict.tracker.baselineSummary
+            : (isMac ? dict.tracker.baselineSummaryMac : dict.tracker.baselineSummary)
                 .replace("{dirs}", String(sess.baselineDirCount))
                 .replace("{regs}", String(sess.baselineRegCount));
           return (
@@ -360,36 +378,40 @@ export function InstallTrackerView({
               <span>{dict.tracker.newTitle}</span>
             </div>
 
-            <div className="inline-flex items-center gap-1 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
-              {(
-                [
-                  { id: "etwRealtime" as TrackMode, label: dict.tracker.modeEtw },
-                  { id: "hybridSnapshot" as TrackMode, label: dict.tracker.modeSnapshot },
-                ] as const
-              ).map((opt) => {
-                const active = trackMode === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setTrackMode(opt.id)}
-                    className={`rounded-[7px] px-2.5 py-1 text-[11.5px] transition-colors duration-150 cursor-pointer ${
-                      active
-                        ? "bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.05)]"
-                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
+            {hasEtw && (
+              <div className="inline-flex items-center gap-1 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
+                {(
+                  [
+                    { id: "etwRealtime" as TrackMode, label: dict.tracker.modeEtw },
+                    { id: "hybridSnapshot" as TrackMode, label: dict.tracker.modeSnapshot },
+                  ] as const
+                ).map((opt) => {
+                  const active = effectiveTrackMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setTrackMode(opt.id)}
+                      className={`rounded-[7px] px-2.5 py-1 text-[11.5px] transition-colors duration-150 cursor-pointer ${
+                        active
+                          ? "bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.05)]"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-            {trackMode === "etwRealtime"
+            {effectiveTrackMode === "etwRealtime"
               ? dict.tracker.modeEtwHint
-              : dict.tracker.modeSnapshotHint}
+              : isMac
+                ? dict.tracker.modeSnapshotHintMac
+                : dict.tracker.modeSnapshotHint}
           </p>
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -405,7 +427,9 @@ export function InstallTrackerView({
                 type="text"
                 value={installerPath}
                 onChange={(e) => setInstallerPath(e.target.value)}
-                placeholder={dict.tracker.installerPlaceholder}
+                placeholder={
+                  isMac ? dict.tracker.installerPlaceholderMac : dict.tracker.installerPlaceholder
+                }
                 className="ui-input h-9 flex-1 px-3 font-mono text-[12px]"
               />
               <button
@@ -426,7 +450,7 @@ export function InstallTrackerView({
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11.5px] font-medium text-[var(--text-tertiary)]">
-                {dict.tracker.extraRootsLabel}
+                {isMac ? dict.tracker.extraRootsLabelMac : dict.tracker.extraRootsLabel}
               </span>
               <button
                 type="button"
@@ -560,9 +584,11 @@ export function InstallTrackerView({
                           <span>
                             {trace.addedFiles.length} {dict.tracker.files}
                           </span>
-                          <span>
-                            {regCount} {dict.tracker.regItems}
-                          </span>
+                          {(capabilities.hasRegistry || regCount > 0) && (
+                            <span>
+                              {regCount} {dict.tracker.regItems}
+                            </span>
+                          )}
                           {svcCount > 0 && (
                             <span>
                               {svcCount} {dict.tracker.services}

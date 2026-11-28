@@ -1,7 +1,19 @@
-export type AppKind = "win32" | "msi" | "storeApp";
+export type PlatformKind = "windows" | "macos" | "linux";
+
+export interface PlatformCapabilities {
+  hasRegistry: boolean;
+  hasRestorePoints: boolean;
+  hasEtwTracker: boolean;
+  hasShellIntegration: boolean;
+  hasPortableMode: boolean;
+  hasSeparateStoreTab: boolean;
+  packageManagerName: "winget" | "homebrew" | "";
+}
+
+export type AppKind = "win32" | "msi" | "storeApp" | "macApp";
 export type InstallScope = "machine" | "user";
-export type Arch = "x64" | "x86" | "arm64" | "neutral";
-export type PackageManagerKind = "none" | "winget" | "scoop" | "chocolatey";
+export type Arch = "x64" | "x86" | "arm64" | "universal" | "neutral";
+export type PackageManagerKind = "none" | "winget" | "scoop" | "chocolatey" | "homebrew";
 
 export interface InstalledApp {
   id: string;
@@ -21,6 +33,8 @@ export interface InstalledApp {
   productCode: string;
   packageFullName: string;
   packageFamilyName: string;
+  bundleId?: string;
+  caskToken?: string;
   kind: AppKind;
   scope: InstallScope;
   arch: Arch;
@@ -40,7 +54,10 @@ export type LeftoverKind =
   | "file"
   | "shortcut"
   | "scheduledTask"
-  | "service";
+  | "service"
+  | "launchAgent"
+  | "launchDaemon"
+  | "preferencePlist";
 
 export type ConfidenceLevel = "high" | "medium" | "protected";
 
@@ -112,7 +129,10 @@ export type StartupSource =
   | "registryLocalMachineWow64Run"
   | "startupFolderUser"
   | "startupFolderCommon"
-  | "scheduledTask";
+  | "scheduledTask"
+  | "macLaunchAgentUser"
+  | "macLaunchAgentGlobal"
+  | "macLaunchDaemon";
 
 export interface StartupItem {
   id: string;
@@ -255,6 +275,7 @@ export interface AppSettings {
   theme: string;
   customTrackRoots?: string[];
   portableAppRoots?: string[];
+  devWorkspaceRoots?: string[];
   defaultTrackMode?: TrackMode;
   closeToTray?: boolean;
   autoCheckUpdates?: boolean;
@@ -273,10 +294,11 @@ export interface TraySnapshot {
   resolvedLocale: string;
   theme: string;
   closeToTray: boolean;
+  platform?: PlatformKind;
 }
 
 export interface TrayNavigatePayload {
-  target: "apps" | "tools" | "tracker" | "settings" | "forceRemove";
+  target: "apps" | "devcache" | "tools" | "tracker" | "settings" | "forceRemove";
 }
 
 export interface SystemStatus {
@@ -286,6 +308,10 @@ export interface SystemStatus {
   dataDir: string;
   windowsVersion: string;
   appVersion: string;
+  platform?: PlatformKind;
+  osVersion?: string;
+  arch?: string;
+  capabilities?: PlatformCapabilities;
 }
 
 export interface UpdateCheckResult {
@@ -365,6 +391,7 @@ export type ExportFormat = "html" | "csv" | "json";
 export type NavTab =
   | "apps"
   | "store"
+  | "devcache"
   | "tools"
   | "tracker"
   | "backups"
@@ -374,6 +401,7 @@ export type ToolsSubTab = "startup" | "portable";
 
 export type AppFilterMode =
   | "all"
+  | "appStore"
   | "updatable"
   | "recent"
   | "large"
@@ -388,6 +416,94 @@ export interface AppListViewState {
   sortField: AppSortField;
   sortDesc: boolean;
 }
+
+export type DevCacheCategory =
+  | "appleXcode"
+  | "packageManagers"
+  | "ideAndEditors"
+  | "containersAndAi"
+  | "workspaceArtifacts";
+
+export type DevCacheSource = "global" | "workspace";
+
+export type DevCacheSafety = "safe" | "review" | "advisory";
+
+export interface DevCacheChild {
+  id: string;
+  name: string;
+  path: string;
+  sizeBytes: number;
+  lastModifiedDays: number | null;
+}
+
+export interface DevCacheItem {
+  id: string;
+  name: string;
+  ecosystem: string;
+  category: DevCacheCategory;
+  source: DevCacheSource;
+  safety: DevCacheSafety;
+  path: string;
+  projectRoot: string | null;
+  projectName: string | null;
+  artifactKind: string | null;
+  sizeBytes: number;
+  itemCount: number;
+  lastModifiedDays: number | null;
+  isActiveProject: boolean;
+  descriptionCode: string;
+  advisoryCommand: string | null;
+  children: DevCacheChild[];
+  selectedByDefault: boolean;
+  requiresElevation: boolean;
+}
+
+export interface DevCacheScanProgress {
+  phase: string;
+  scannedCount: number;
+  totalReclaimableBytes: number;
+  currentLabel: string;
+}
+
+export interface DevCacheScanResult {
+  items: DevCacheItem[];
+  totalBytes: number;
+  safeBytes: number;
+  reviewBytes: number;
+  workspaceBytes: number;
+  scannedAt: string;
+  cancelled: boolean;
+}
+
+export interface DevCacheCleanTarget {
+  id: string;
+  path: string;
+  sizeBytes: number;
+  requiresElevation: boolean;
+}
+
+export interface DevCacheCleanOptions {
+  useRecycleBin: boolean;
+}
+
+export interface DevCacheCleanItemResult {
+  itemId: string;
+  path: string;
+  success: boolean;
+  freedBytes: number;
+  error: string | null;
+}
+
+export interface DevCacheCleanReport {
+  succeeded: number;
+  failed: number;
+  freedBytes: number;
+  details: DevCacheCleanItemResult[];
+}
+
+export type DevCacheViewMode = "all" | "global" | "workspace";
+
+export type DevCacheFilterMode = "all" | "stale30" | "stale90" | "large" | "safe";
 
 export interface ToastMessage {
   id: string;

@@ -1,9 +1,12 @@
 import { useEffect } from "react";
 import { Activity, Hammer, X } from "lucide-react";
 import type { Dict } from "../i18n";
+import type { SystemStatus } from "../types";
+import { isMacPlatform } from "../utils/platform";
 
 interface DropActionModalProps {
   dict: Dict;
+  status: SystemStatus | null;
   path: string;
   onForceRemove: () => void;
   onTrackInstall: () => void;
@@ -12,11 +15,13 @@ interface DropActionModalProps {
 
 export function DropActionModal({
   dict,
+  status,
   path,
   onForceRemove,
   onTrackInstall,
   onClose,
 }: DropActionModalProps) {
+  const isMac = isMacPlatform(status);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -91,7 +96,7 @@ export function DropActionModal({
                   {dict.drop.forceTitle}
                 </div>
                 <div className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                  {dict.drop.forceDesc}
+                  {isMac ? dict.drop.forceDescMac : dict.drop.forceDesc}
                 </div>
               </div>
             </button>

@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Download,
   ExternalLink,
+  FolderGit2,
   FolderOpen,
   FolderPlus,
   HardDrive,
@@ -29,6 +30,7 @@ import type {
   UpdateProgressEvent,
 } from "../types";
 import { formatBytes } from "../utils/format";
+import { isMacPlatform, resolveCapabilities } from "../utils/platform";
 import { BrandLogo } from "./BrandLogo";
 
 interface SettingsViewProps {
@@ -64,6 +66,10 @@ export function SettingsView({
   onSave,
   onNotify,
 }: SettingsViewProps) {
+  const isMac = isMacPlatform(status);
+  const capabilities = resolveCapabilities(status);
+  const revealDirLabel = isMac ? dict.common.revealInFinder : dict.common.openDir;
+
   const [saving, setSaving] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
 
@@ -77,11 +83,12 @@ export function SettingsView({
   const updatesSectionRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
+    if (!capabilities.hasShellIntegration) return;
     void api
       .getShellIntegrationStatus()
       .then(setShellStatus)
       .catch(() => {});
-  }, []);
+  }, [capabilities.hasShellIntegration]);
 
   useEffect(() => {
     if (focusUpdatesSeq > 0) {
@@ -140,6 +147,19 @@ export function SettingsView({
     await updateSettings({ portableAppRoots: current.filter((r) => r !== root) });
   };
 
+  const handleAddDevWorkspaceRoot = async () => {
+    const picked = await api.pickFolder();
+    if (!picked) return;
+    const current = settings.devWorkspaceRoots ?? [];
+    if (current.some((r) => r.toLowerCase() === picked.toLowerCase())) return;
+    await updateSettings({ devWorkspaceRoots: [...current, picked] });
+  };
+
+  const handleRemoveDevWorkspaceRoot = async (root: string) => {
+    const current = settings.devWorkspaceRoots ?? [];
+    await updateSettings({ devWorkspaceRoots: current.filter((r) => r !== root) });
+  };
+
   const updateStage = updateProgress.stage;
   const updateBusy =
     updateStage === "downloading" ||
@@ -164,7 +184,9 @@ export function SettingsView({
 
   const trackRoots = settings.customTrackRoots ?? [];
   const portableRoots = settings.portableAppRoots ?? [];
+  const devWorkspaceRoots = settings.devWorkspaceRoots ?? [];
   const defaultTrackMode: TrackMode = settings.defaultTrackMode ?? "hybridSnapshot";
+  const osLabel = status?.osVersion || status?.windowsVersion || (isMac ? "macOS" : "Windows");
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-y-auto bg-[var(--bg-canvas)] px-6 pt-5 pb-10">
@@ -175,7 +197,7 @@ export function SettingsView({
               {dict.settings.title}
             </h1>
             <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-              {dict.settings.subtitle}
+              {isMac ? dict.settings.subtitleMac : dict.settings.subtitle}
             </p>
           </div>
           <div className="flex h-8 items-center gap-1.5 text-[12px] text-[var(--text-tertiary)]">
@@ -193,7 +215,7 @@ export function SettingsView({
           </div>
         </div>
 
-        {/* Portable Mode */}
+        {/* Portable Mode (Windows) or Clean Application Data Directory (macOS) */}
         <section className="ui-card space-y-3.5 p-5">
           <div className="flex items-start justify-between gap-4">
             <div className="flex items-start gap-3">
@@ -203,18 +225,24 @@ export function SettingsView({
               />
               <div>
                 <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                  {dict.settings.portableTitle}
+                  {capabilities.hasPortableMode
+                    ? dict.settings.portableTitle
+                    : dict.settings.dataDirTitleMac}
                 </div>
                 <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                  {dict.settings.portableDesc}
+                  {capabilities.hasPortableMode
+                    ? dict.settings.portableDesc
+                    : dict.settings.dataDirDescMac}
                 </p>
               </div>
             </div>
-            <SwitchControl
-              checked={settings.portableMode}
-              onChange={(v) => void updateSettings({ portableMode: v })}
-              ariaLabel={dict.settings.portableTitle}
-            />
+            {capabilities.hasPortableMode && (
+              <SwitchControl
+                checked={settings.portableMode}
+                onChange={(v) => void updateSettings({ portableMode: v })}
+                ariaLabel={dict.settings.portableTitle}
+              />
+            )}
           </div>
 
           <div className="flex items-center justify-between gap-3 rounded-[10px] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-[11.5px]">
@@ -233,12 +261,12 @@ export function SettingsView({
                 className="h-3 w-3 text-[var(--text-tertiary)]"
                 strokeWidth={1.5}
               />
-              {dict.common.openDir}
+              {revealDirLabel}
             </button>
           </div>
         </section>
 
-        {/* System Tray & Window Behavior */}
+        {/* System Tray / Menu Bar & Window Behavior */}
         <section className="ui-card space-y-3.5 p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-start gap-3">
@@ -248,10 +276,10 @@ export function SettingsView({
               />
               <div>
                 <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                  {dict.settings.trayTitle}
+                  {isMac ? dict.settings.trayTitleMac : dict.settings.trayTitle}
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                  {dict.settings.trayDesc}
+                  {isMac ? dict.settings.trayDescMac : dict.settings.trayDesc}
                 </p>
               </div>
             </div>
@@ -263,49 +291,51 @@ export function SettingsView({
               }}
               className="ui-btn-secondary h-7.5 shrink-0 px-2.5 text-[12px]"
             >
-              <span>{dict.settings.previewTrayMenu}</span>
+              <span>{isMac ? dict.settings.previewTrayMenuMac : dict.settings.previewTrayMenu}</span>
             </button>
           </div>
           <div className="divide-y divide-[var(--border-hairline)]">
             <ToggleRow
-              label={dict.settings.closeToTrayLabel}
+              label={isMac ? dict.settings.closeToTrayLabelMac : dict.settings.closeToTrayLabel}
               checked={Boolean(settings.closeToTray)}
               onChange={(v) => void updateSettings({ closeToTray: v })}
             />
           </div>
         </section>
 
-        {/* Windows Explorer Integration */}
-        <section className="ui-card space-y-3.5 p-5">
-          <div className="flex items-start gap-3">
-            <MousePointerClick
-              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-tertiary)]"
-              strokeWidth={1.5}
-            />
-            <div>
-              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                {dict.settings.shellTitle}
+        {/* Windows Explorer Integration (Windows only) */}
+        {capabilities.hasShellIntegration && (
+          <section className="ui-card space-y-3.5 p-5">
+            <div className="flex items-start gap-3">
+              <MousePointerClick
+                className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-tertiary)]"
+                strokeWidth={1.5}
+              />
+              <div>
+                <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.shellTitle}
+                </div>
+                <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                  {dict.settings.shellDesc}
+                </p>
               </div>
-              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                {dict.settings.shellDesc}
-              </p>
             </div>
-          </div>
-          <div className="divide-y divide-[var(--border-hairline)]">
-            <ToggleRow
-              label={dict.settings.shellForceLabel}
-              checked={shellStatus.forceRemoveEnabled}
-              disabled={shellBusy}
-              onChange={(v) => void handleToggleShell(v, shellStatus.trackInstallEnabled)}
-            />
-            <ToggleRow
-              label={dict.settings.shellTrackLabel}
-              checked={shellStatus.trackInstallEnabled}
-              disabled={shellBusy}
-              onChange={(v) => void handleToggleShell(shellStatus.forceRemoveEnabled, v)}
-            />
-          </div>
-        </section>
+            <div className="divide-y divide-[var(--border-hairline)]">
+              <ToggleRow
+                label={dict.settings.shellForceLabel}
+                checked={shellStatus.forceRemoveEnabled}
+                disabled={shellBusy}
+                onChange={(v) => void handleToggleShell(v, shellStatus.trackInstallEnabled)}
+              />
+              <ToggleRow
+                label={dict.settings.shellTrackLabel}
+                checked={shellStatus.trackInstallEnabled}
+                disabled={shellBusy}
+                onChange={(v) => void handleToggleShell(shellStatus.forceRemoveEnabled, v)}
+              />
+            </div>
+          </section>
+        )}
 
         {/* Safety Defaults */}
         <section className="ui-card space-y-3.5 p-5">
@@ -315,56 +345,114 @@ export function SettingsView({
           </div>
           <div className="divide-y divide-[var(--border-hairline)]">
             <ToggleRow
-              label={dict.wizard.useRecycleBin}
+              label={isMac ? dict.wizard.useTrashMac : dict.wizard.useRecycleBin}
               checked={settings.useRecycleBin}
               onChange={(v) => void updateSettings({ useRecycleBin: v })}
             />
             <ToggleRow
-              label={dict.wizard.backupRegistry}
+              label={isMac ? dict.wizard.backupPlistMac : dict.wizard.backupRegistry}
               checked={settings.autoBackupRegistry}
               onChange={(v) => void updateSettings({ autoBackupRegistry: v })}
             />
-            <ToggleRow
-              label={dict.wizard.createRestorePoint}
-              checked={settings.createRestorePoint}
-              onChange={(v) => void updateSettings({ createRestorePoint: v })}
-            />
+            {capabilities.hasRestorePoints && (
+              <ToggleRow
+                label={dict.wizard.createRestorePoint}
+                checked={settings.createRestorePoint}
+                onChange={(v) => void updateSettings({ createRestorePoint: v })}
+              />
+            )}
           </div>
+        </section>
+
+        {/* Cross-Platform Developer Workspace Folders */}
+        <section className="ui-card space-y-3 p-5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <FolderGit2
+                className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-tertiary)]"
+                strokeWidth={1.5}
+              />
+              <div>
+                <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.devWorkspaceTitle}
+                </div>
+                <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                  {dict.settings.devWorkspaceDesc}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleAddDevWorkspaceRoot}
+              className="ui-btn-secondary h-7.5 shrink-0 px-2.5 text-[12px]"
+            >
+              <FolderPlus className="h-3.5 w-3.5 text-[var(--text-tertiary)]" strokeWidth={1.5} />
+              <span>{dict.settings.devWorkspaceAdd}</span>
+            </button>
+          </div>
+          {devWorkspaceRoots.length === 0 ? (
+            <div className="rounded-[10px] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-[12px] text-[var(--text-tertiary)]">
+              {dict.settings.devWorkspaceEmpty}
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {devWorkspaceRoots.map((root) => (
+                <span
+                  key={root}
+                  className="inline-flex items-center gap-1.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--text-primary)]"
+                >
+                  <span>{root}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveDevWorkspaceRoot(root)}
+                    aria-label="Remove folder"
+                    className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="h-3 w-3" strokeWidth={1.5} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
         </section>
 
         {/* Install Tracker Default Engine & Extra Folders */}
         <section className="ui-card space-y-3.5 p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-              {dict.settings.defaultTrackModeLabel}
-            </div>
-            <div className="inline-flex items-center gap-1 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
-              {(
-                [
-                  { id: "etwRealtime" as TrackMode, label: dict.tracker.modeEtw },
-                  { id: "hybridSnapshot" as TrackMode, label: dict.tracker.modeSnapshot },
-                ] as const
-              ).map((opt) => {
-                const active = defaultTrackMode === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => void updateSettings({ defaultTrackMode: opt.id })}
-                    className={`rounded-[7px] px-2.5 py-1 text-[12px] transition-colors duration-150 cursor-pointer ${
-                      active
-                        ? "bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.05)]"
-                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          {capabilities.hasEtwTracker && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.defaultTrackModeLabel}
+                </div>
+                <div className="inline-flex items-center gap-1 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
+                  {(
+                    [
+                      { id: "etwRealtime" as TrackMode, label: dict.tracker.modeEtw },
+                      { id: "hybridSnapshot" as TrackMode, label: dict.tracker.modeSnapshot },
+                    ] as const
+                  ).map((opt) => {
+                    const active = defaultTrackMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => void updateSettings({ defaultTrackMode: opt.id })}
+                        className={`rounded-[7px] px-2.5 py-1 text-[12px] transition-colors duration-150 cursor-pointer ${
+                          active
+                            ? "bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.05)]"
+                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
-          <div className="h-px bg-[var(--border-hairline)]" />
+              <div className="h-px bg-[var(--border-hairline)]" />
+            </>
+          )}
 
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -372,7 +460,7 @@ export function SettingsView({
                 {dict.settings.trackRootsTitle}
               </div>
               <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                {dict.settings.trackRootsDesc}
+                {isMac ? dict.settings.trackRootsDescMac : dict.settings.trackRootsDesc}
               </p>
             </div>
             <button
@@ -409,15 +497,15 @@ export function SettingsView({
           )}
         </section>
 
-        {/* Portable Software Library Folders */}
+        {/* Portable Software Library / Custom App Folders */}
         <section className="ui-card space-y-3 p-5">
           <div className="flex items-start justify-between gap-3">
             <div>
               <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                {dict.settings.portableRootsTitle}
+                {isMac ? dict.settings.portableRootsTitleMac : dict.settings.portableRootsTitle}
               </div>
               <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                {dict.settings.portableRootsDesc}
+                {isMac ? dict.settings.portableRootsDescMac : dict.settings.portableRootsDesc}
               </p>
             </div>
             <button
@@ -426,12 +514,12 @@ export function SettingsView({
               className="ui-btn-secondary h-7.5 shrink-0 px-2.5 text-[12px]"
             >
               <FolderPlus className="h-3.5 w-3.5 text-[var(--text-tertiary)]" strokeWidth={1.5} />
-              <span>{dict.portable.addRoot}</span>
+              <span>{isMac ? dict.portable.addRootMac : dict.portable.addRoot}</span>
             </button>
           </div>
           {portableRoots.length === 0 ? (
             <div className="rounded-[10px] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-[12px] text-[var(--text-tertiary)]">
-              {dict.settings.portableRootsEmpty}
+              {isMac ? dict.settings.portableRootsEmptyMac : dict.settings.portableRootsEmpty}
             </div>
           ) : (
             <div className="flex flex-wrap gap-1.5">
@@ -465,11 +553,13 @@ export function SettingsView({
               checked={settings.showSystemComponents}
               onChange={(v) => void updateSettings({ showSystemComponents: v })}
             />
-            <ToggleRow
-              label={dict.settings.showUpdates}
-              checked={settings.showWindowsUpdates}
-              onChange={(v) => void updateSettings({ showWindowsUpdates: v })}
-            />
+            {capabilities.hasRegistry && (
+              <ToggleRow
+                label={dict.settings.showUpdates}
+                checked={settings.showWindowsUpdates}
+                onChange={(v) => void updateSettings({ showWindowsUpdates: v })}
+              />
+            )}
           </div>
         </section>
 
@@ -561,13 +651,11 @@ export function SettingsView({
             <div>
               {dict.settings.versionLabel}{" "}
               <span className="num-tabular font-mono text-[var(--text-primary)]">
-                v{status?.appVersion ?? "0.5.1"}
+                v{status?.appVersion ?? "0.6.0"}
               </span>{" "}
-              | Tauri v2 + Rust (windows-rs) + React / TypeScript
+              | Tauri v2 + Rust + React / TypeScript
             </div>
-            <div className="num-tabular text-[var(--text-tertiary)]">
-              {status?.windowsVersion ?? "Windows"}
-            </div>
+            <div className="num-tabular text-[var(--text-tertiary)]">{osLabel}</div>
           </div>
 
           <div className="h-px bg-[var(--border-hairline)]" />
@@ -594,7 +682,9 @@ export function SettingsView({
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-secondary)]" strokeWidth={1.5} />
                       <span>
                         {updateStage === "verifying"
-                          ? dict.settings.verifyingUpdate
+                          ? isMac
+                            ? dict.settings.verifyingUpdateMac
+                            : dict.settings.verifyingUpdate
                           : dict.settings.downloadingUpdate.replace("{version}", displayVersion)}
                       </span>
                     </div>
@@ -636,7 +726,7 @@ export function SettingsView({
                       </span>
                     </div>
                     <p className="text-[11.5px] text-[var(--text-secondary)]">
-                      {dict.settings.updateReadyHint}
+                      {isMac ? dict.settings.updateReadyHintMac : dict.settings.updateReadyHint}
                     </p>
                   </div>
                   <button
@@ -706,7 +796,7 @@ export function SettingsView({
                       </div>
                       {!canInAppUpdate && (
                         <p className="text-[11.5px] text-[var(--text-secondary)]">
-                          {dict.settings.updateNoAsset}
+                          {isMac ? dict.settings.updateNoAssetMac : dict.settings.updateNoAsset}
                         </p>
                       )}
                     </div>
