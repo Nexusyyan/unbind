@@ -390,18 +390,23 @@ export type ExportFormat = "html" | "csv" | "json";
 
 export type NavTab =
   | "apps"
-  | "store"
   | "devcache"
   | "tools"
   | "tracker"
   | "backups"
   | "settings";
 
+export type AppSourceFilter =
+  | "all"
+  | "direct"
+  | "appStore"
+  | "homebrew"
+  | "packageManager";
+
 export type ToolsSubTab = "startup" | "portable";
 
 export type AppFilterMode =
   | "all"
-  | "appStore"
   | "updatable"
   | "recent"
   | "large"

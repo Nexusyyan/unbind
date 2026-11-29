@@ -20,6 +20,7 @@ import type {
   ActiveTrackSession,
   AppListViewState,
   AppSettings,
+  AppSourceFilter,
   BackupEntry,
   CliAction,
   DevCacheScanProgress,
@@ -41,6 +42,7 @@ import type {
   UpdateProgressEvent,
   WingetUpdateInfo,
 } from "./types";
+import { computeAppSourceCounts } from "./utils/format";
 import { isMacPlatform, resolveCapabilities } from "./utils/platform";
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -95,9 +97,9 @@ export function App() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
 
-  // Lifted filter/sort/search states per list tab so switching tabs never loses context.
+  // Lifted filter/sort/search state & active app source filter so switching views keeps context.
   const [appsViewState, setAppsViewState] = useState<AppListViewState>(DEFAULT_LIST_STATE);
-  const [storeViewState, setStoreViewState] = useState<AppListViewState>(DEFAULT_LIST_STATE);
+  const [appSourceFilter, setAppSourceFilter] = useState<AppSourceFilter>("all");
 
   const [apps, setApps] = useState<InstalledApp[]>([]);
   const [appsLoading, setAppsLoading] = useState(true);
@@ -181,12 +183,19 @@ export function App() {
     [],
   );
 
-  // Redirect away from separate "store" tab if platform does not have one (macOS)
+  // Keep platform-specific source filters aligned if platform changes in preview mode
   useEffect(() => {
-    if (!capabilities.hasSeparateStoreTab && activeTab === "store") {
-      setActiveTab("apps");
+    if (isMac && appSourceFilter === "packageManager") {
+      setAppSourceFilter("homebrew");
+    } else if (!isMac && appSourceFilter === "homebrew") {
+      setAppSourceFilter("packageManager");
     }
-  }, [capabilities.hasSeparateStoreTab, activeTab]);
+  }, [isMac, appSourceFilter]);
+
+  const handleSelectAppSource = useCallback((source: AppSourceFilter) => {
+    setActiveTab("apps");
+    setAppSourceFilter(source);
+  }, []);
 
   // Apply Dark / Light / System theme class to <html>
   useEffect(() => {
@@ -962,19 +971,18 @@ export function App() {
   );
 
   const counts = useMemo(() => {
-    let win32Count = 0;
-    let storeCount = 0;
+    const appCounts = computeAppSourceCounts(apps, {
+      showSystemComponents: settings.showSystemComponents,
+      showWindowsUpdates: settings.showWindowsUpdates,
+    });
     let totalSizeKb = 0;
     for (const a of apps) {
       if (!settings.showSystemComponents && a.isSystemComponent) continue;
       if (!settings.showWindowsUpdates && a.isWindowsUpdate) continue;
-      if (a.kind === "storeApp") storeCount++;
-      else win32Count++;
       totalSizeKb += a.estimatedSizeKb;
     }
     return {
-      apps: win32Count,
-      store: storeCount,
+      apps: appCounts,
       tools: startupItems.filter((s) => s.enabled).length + portableApps.length,
       traces: traces.length,
       activeTracks: activeTracks.length,
@@ -1004,7 +1012,9 @@ export function App() {
           dict={dict}
           status={status}
           activeTab={activeTab}
+          appSourceFilter={appSourceFilter}
           onSelectTab={setActiveTab}
+          onSelectAppSource={handleSelectAppSource}
           counts={counts}
           devCacheBytes={devCacheResult?.totalBytes ?? 0}
           devCacheScanning={devCacheScanning}
@@ -1013,16 +1023,16 @@ export function App() {
         />
 
         <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-tl-[12px] border-t border-l border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
-          {(activeTab === "apps" || activeTab === "store") && (
+          {activeTab === "apps" && (
             <AppListView
               dict={dict}
               status={status}
               apps={apps}
               loading={appsLoading}
-              storeOnly={activeTab === "store" && capabilities.hasSeparateStoreTab}
+              sourceFilter={appSourceFilter}
               settings={settings}
-              viewState={activeTab === "store" ? storeViewState : appsViewState}
-              onChangeViewState={activeTab === "store" ? setStoreViewState : setAppsViewState}
+              viewState={appsViewState}
+              onChangeViewState={setAppsViewState}
               icons={icons}
               onRequestIcons={requestIcons}
               wingetUpdates={wingetUpdates}

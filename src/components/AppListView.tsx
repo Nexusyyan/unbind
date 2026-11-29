@@ -31,6 +31,7 @@ import type {
   AppListViewState,
   AppSettings,
   AppSortField,
+  AppSourceFilter,
   ExportFormat,
   InstalledApp,
   PackageManagerKind,
@@ -42,6 +43,7 @@ import {
   filterAndSortApps,
   formatArchLabel,
   formatSizeKb,
+  matchesAppSource,
 } from "../utils/format";
 import { isMacPlatform, resolveCapabilities } from "../utils/platform";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -51,7 +53,7 @@ interface AppListViewProps {
   status: SystemStatus | null;
   apps: InstalledApp[];
   loading: boolean;
-  storeOnly: boolean;
+  sourceFilter: AppSourceFilter;
   settings: AppSettings;
   viewState: AppListViewState;
   onChangeViewState: (updater: (prev: AppListViewState) => AppListViewState) => void;
@@ -97,7 +99,7 @@ export function AppListView({
   status,
   apps,
   loading,
-  storeOnly,
+  sourceFilter,
   settings,
   viewState,
   onChangeViewState,
@@ -123,9 +125,17 @@ export function AppListView({
   const { query, filterMode, sortField, sortDesc } = viewState;
   const isMac = isMacPlatform(status);
   const capabilities = resolveCapabilities(status);
-  const includeStoreInApps = !storeOnly && !capabilities.hasSeparateStoreTab;
   const isHomebrew = capabilities.packageManagerName === "homebrew";
   const hasPkgManager = capabilities.packageManagerName !== "";
+  const isStoreSource = sourceFilter === "appStore";
+  const showPackageUpdates =
+    hasPkgManager &&
+    (isHomebrew
+      ? sourceFilter === "homebrew"
+      : sourceFilter === "all" || sourceFilter === "packageManager");
+  const showSystemFilter = sourceFilter === "all" || sourceFilter === "direct";
+  const showBrokenFilter = capabilities.hasRegistry && !isStoreSource;
+  const showForceRemoval = isMac || !isStoreSource;
   const revealFolderLabel = isMac ? dict.appList.revealInFinder : dict.appList.openFolder;
 
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
@@ -175,54 +185,133 @@ export function AppListView({
     [wingetUpdates],
   );
 
+  const filterCounts = useMemo(
+    () =>
+      computeFilterCounts(apps, {
+        sourceFilter,
+        query,
+        showSystemComponents: settings.showSystemComponents,
+        showWindowsUpdates: settings.showWindowsUpdates,
+        updatableAppIds: showPackageUpdates ? updatableAppIds : undefined,
+      }),
+    [apps, sourceFilter, query, settings, showPackageUpdates, updatableAppIds],
+  );
+
+  const filters = useMemo<Array<{ id: AppFilterMode; label: string; count: number }>>(
+    () => [
+      { id: "all", label: dict.toolbar.filterAll, count: filterCounts.all },
+      ...(showPackageUpdates && (wingetChecked || filterCounts.updatable > 0)
+        ? [
+            {
+              id: "updatable" as AppFilterMode,
+              label: dict.toolbar.filterUpdatable,
+              count: filterCounts.updatable,
+            },
+          ]
+        : []),
+      { id: "recent", label: dict.toolbar.filterRecent, count: filterCounts.recent },
+      { id: "large", label: dict.toolbar.filterLarge, count: filterCounts.large },
+      ...(showBrokenFilter
+        ? [
+            {
+              id: "broken" as AppFilterMode,
+              label: dict.toolbar.filterBroken,
+              count: filterCounts.broken,
+            },
+          ]
+        : []),
+      ...(showSystemFilter
+        ? [
+            {
+              id: "system" as AppFilterMode,
+              label: dict.toolbar.filterSystem,
+              count: filterCounts.system,
+            },
+          ]
+        : []),
+    ],
+    [
+      dict.toolbar,
+      filterCounts,
+      showPackageUpdates,
+      wingetChecked,
+      showBrokenFilter,
+      showSystemFilter,
+    ],
+  );
+
+  const effectiveFilterMode: AppFilterMode = useMemo(
+    () => (filters.some((f) => f.id === filterMode) ? filterMode : "all"),
+    [filters, filterMode],
+  );
+
+  useEffect(() => {
+    if (effectiveFilterMode !== filterMode) {
+      onChangeViewState((prev) =>
+        prev.filterMode === "all" ? prev : { ...prev, filterMode: "all" },
+      );
+    }
+  }, [effectiveFilterMode, filterMode, onChangeViewState]);
+
+  useEffect(() => {
+    if (selectedAppId) {
+      const existsInSource = apps.some(
+        (a) => a.id === selectedAppId && matchesAppSource(a, sourceFilter),
+      );
+      if (!existsInSource) {
+        setSelectedAppId(null);
+      }
+    }
+    setBatchIds((prev) => {
+      if (prev.size === 0) return prev;
+      const allowed = new Set(
+        apps.filter((a) => matchesAppSource(a, sourceFilter)).map((a) => a.id),
+      );
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (allowed.has(id)) next.add(id);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+    lastBatchIdxRef.current = null;
+  }, [sourceFilter, apps, selectedAppId]);
+
   const visibleApps = useMemo(
     () =>
       filterAndSortApps(apps, {
-        storeOnly,
-        includeStoreInApps,
+        sourceFilter,
         query,
-        filterMode,
+        filterMode: effectiveFilterMode,
         sortField,
         sortDesc,
         showSystemComponents: settings.showSystemComponents,
         showWindowsUpdates: settings.showWindowsUpdates,
-        updatableAppIds,
+        updatableAppIds: showPackageUpdates ? updatableAppIds : undefined,
       }),
     [
       apps,
-      storeOnly,
-      includeStoreInApps,
+      sourceFilter,
       query,
-      filterMode,
+      effectiveFilterMode,
       sortField,
       sortDesc,
       settings,
+      showPackageUpdates,
       updatableAppIds,
     ],
   );
 
-  const filterCounts = useMemo(
-    () =>
-      computeFilterCounts(apps, {
-        storeOnly,
-        includeStoreInApps,
-        query,
-        showSystemComponents: settings.showSystemComponents,
-        showWindowsUpdates: settings.showWindowsUpdates,
-        updatableAppIds,
-      }),
-    [apps, storeOnly, includeStoreInApps, query, settings, updatableAppIds],
-  );
-
   const matchedUpdatables = useMemo(() => {
+    if (!showPackageUpdates) return [];
     const list: Array<{ app: InstalledApp; update: WingetUpdateInfo }> = [];
     for (const app of apps) {
-      if (capabilities.hasSeparateStoreTab && app.kind === "storeApp") continue;
+      if (!matchesAppSource(app, sourceFilter)) continue;
+      if (!isHomebrew && app.kind === "storeApp") continue;
       const upd = wingetUpdates[app.id];
       if (upd) list.push({ app, update: upd });
     }
     return list;
-  }, [apps, wingetUpdates, capabilities.hasSeparateStoreTab]);
+  }, [apps, wingetUpdates, showPackageUpdates, sourceFilter, isHomebrew]);
 
   const maxSizeKb = useMemo(
     () => Math.max(1, ...visibleApps.map((a) => a.estimatedSizeKb)),
@@ -411,46 +500,17 @@ export function AppListView({
     }
   };
 
-  const filters: Array<{ id: AppFilterMode; label: string; count: number }> = storeOnly
-    ? [
-        { id: "all", label: dict.toolbar.filterAll, count: filterCounts.all },
-        { id: "recent", label: dict.toolbar.filterRecent, count: filterCounts.recent },
-        { id: "system", label: dict.toolbar.filterSystem, count: filterCounts.system },
-      ]
-    : [
-        { id: "all", label: dict.toolbar.filterAll, count: filterCounts.all },
-        ...(includeStoreInApps
-          ? [
-              {
-                id: "appStore" as AppFilterMode,
-                label: dict.toolbar.filterAppStore,
-                count: filterCounts.appStore,
-              },
-            ]
-          : []),
-        ...(wingetChecked || filterCounts.updatable > 0
-          ? [
-              {
-                id: "updatable" as AppFilterMode,
-                label: dict.toolbar.filterUpdatable,
-                count: filterCounts.updatable,
-              },
-            ]
-          : []),
-        { id: "recent", label: dict.toolbar.filterRecent, count: filterCounts.recent },
-        { id: "large", label: dict.toolbar.filterLarge, count: filterCounts.large },
-        ...(capabilities.hasRegistry
-          ? [{ id: "broken" as AppFilterMode, label: dict.toolbar.filterBroken, count: filterCounts.broken }]
-          : []),
-        { id: "system", label: dict.toolbar.filterSystem, count: filterCounts.system },
-      ];
-
   const sortOptions: Array<{ id: AppSortField; label: string }> = [
     { id: "name", label: dict.toolbar.sortName },
     { id: "size", label: dict.toolbar.sortSize },
     { id: "date", label: dict.toolbar.sortDate },
     { id: "publisher", label: dict.toolbar.sortPublisher },
   ];
+
+  const hasInspector = Boolean(selectedApp);
+  const listGridClass = hasInspector
+    ? "grid-cols-[minmax(120px,1fr)_84px_112px] @[540px]:grid-cols-[minmax(148px,1fr)_92px_92px_118px]"
+    : "grid-cols-[minmax(120px,1fr)_84px_112px] @[540px]:grid-cols-[minmax(148px,1fr)_92px_92px_118px] @[720px]:grid-cols-[minmax(200px,1fr)_100px_96px_100px_118px]";
 
   const currentSortLabel =
     sortOptions.find((opt) => opt.id === sortField)?.label ?? dict.toolbar.sortName;
@@ -510,7 +570,7 @@ export function AppListView({
               <span>{dict.toolbar.refresh}</span>
             </button>
 
-            {!storeOnly && hasPkgManager && (
+            {showPackageUpdates && (
               <button
                 type="button"
                 onClick={() => void onCheckWingetUpdates()}
@@ -538,7 +598,7 @@ export function AppListView({
               </button>
             )}
 
-            {!storeOnly && (
+            {showForceRemoval && (
               <button
                 type="button"
                 onClick={() => onForceUninstall()}
@@ -609,7 +669,7 @@ export function AppListView({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1">
             {filters.map((f) => {
-              const active = filterMode === f.id;
+              const active = effectiveFilterMode === f.id;
               return (
                 <button
                   key={f.id}
@@ -635,9 +695,8 @@ export function AppListView({
               );
             })}
 
-            {!storeOnly &&
-              capabilities.hasRegistry &&
-              filterMode === "broken" &&
+            {showBrokenFilter &&
+              effectiveFilterMode === "broken" &&
               cleanableBrokenApps.length > 0 && (
                 <button
                   type="button"
@@ -649,8 +708,8 @@ export function AppListView({
                 </button>
               )}
 
-            {!storeOnly &&
-              filterMode === "updatable" &&
+            {showPackageUpdates &&
+              effectiveFilterMode === "updatable" &&
               matchedUpdatables.length > 0 &&
               !batchUpgradingLabel && (
                 <button
@@ -780,30 +839,34 @@ export function AppListView({
 
       {/* Main Content Area: Virtualized List + Optional Inspector Drawer */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className="@container flex min-w-0 flex-1 flex-col">
           {/* Borderless Interactive Sortable Table Header */}
-          <div className="grid grid-cols-[minmax(200px,1fr)_104px_98px_108px_108px] items-center gap-3 border-b border-[var(--border-hairline)] py-2 pr-[30px] pl-6 text-[11.5px] font-medium text-[var(--text-tertiary)] select-none">
+          <div
+            className={`grid ${listGridClass} items-center gap-3 border-b border-[var(--border-hairline)] py-2 pr-[30px] pl-6 text-[11.5px] font-medium text-[var(--text-tertiary)] select-none`}
+          >
             <button
               type="button"
               onClick={() => handleHeaderSort("name")}
-              className="inline-flex items-center gap-1 text-left transition-colors hover:text-[var(--text-primary)] cursor-pointer"
+              className="inline-flex min-w-0 items-center gap-1 text-left transition-colors hover:text-[var(--text-primary)] cursor-pointer"
             >
-              <span className={sortField === "name" ? "text-[var(--text-primary)]" : ""}>
+              <span className={`truncate ${sortField === "name" ? "text-[var(--text-primary)]" : ""}`}>
                 {dict.appList.colName}
               </span>
               {renderSortIcon("name")}
             </button>
-            <div>{dict.appList.colVersion}</div>
-            <button
-              type="button"
-              onClick={() => handleHeaderSort("date")}
-              className="inline-flex items-center gap-1 text-left transition-colors hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <span className={sortField === "date" ? "text-[var(--text-primary)]" : ""}>
-                {dict.appList.colDate}
-              </span>
-              {renderSortIcon("date")}
-            </button>
+            <div className="hidden truncate @[540px]:block">{dict.appList.colVersion}</div>
+            {!hasInspector && (
+              <button
+                type="button"
+                onClick={() => handleHeaderSort("date")}
+                className="hidden items-center gap-1 text-left transition-colors hover:text-[var(--text-primary)] cursor-pointer @[720px]:inline-flex"
+              >
+                <span className={sortField === "date" ? "text-[var(--text-primary)]" : ""}>
+                  {dict.appList.colDate}
+                </span>
+                {renderSortIcon("date")}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleHeaderSort("size")}
@@ -889,7 +952,7 @@ export function AppListView({
                         height: `${virtualRow.size - 2}px`,
                         transform: `translateY(${virtualRow.start}px)`,
                       }}
-                      className={`group grid grid-cols-[minmax(200px,1fr)_104px_98px_108px_108px] items-center gap-3 rounded-[10px] px-3 transition-colors duration-150 cursor-pointer ${
+                      className={`group grid ${listGridClass} items-center gap-3 rounded-[10px] px-3 transition-colors duration-150 cursor-pointer ${
                         isSelected || isChecked
                           ? "bg-[var(--bg-selected)]"
                           : "hover:bg-[var(--bg-hover)]"
@@ -940,9 +1003,9 @@ export function AppListView({
                                 {dict.appList.brokenBadge}
                               </span>
                             )}
-                            {includeStoreInApps && app.kind === "storeApp" && (
+                            {sourceFilter === "all" && app.kind === "storeApp" && (
                               <span className="shrink-0 rounded-full bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                                {dict.appList.appStoreBadge}
+                                {isMac ? dict.appList.appStoreBadge : dict.appList.msStoreBadge}
                               </span>
                             )}
                             {pmTag && (
@@ -963,7 +1026,7 @@ export function AppListView({
                       </div>
 
                       {/* Version (+ Subtle Winget / Brew Update Indicator) */}
-                      <div className="min-w-0">
+                      <div className="hidden min-w-0 @[540px]:block">
                         <div
                           className={`num-tabular truncate text-[12px] ${
                             app.version
@@ -973,7 +1036,7 @@ export function AppListView({
                         >
                           {app.version || "-"}
                         </div>
-                        {wingetUpdates[app.id] && (
+                        {showPackageUpdates && wingetUpdates[app.id] && (
                           <div
                             title={`${wingetUpdates[app.id].packageId}: ${wingetUpdates[app.id].currentVersion} -> ${wingetUpdates[app.id].availableVersion}`}
                             className="num-tabular mt-0.5 truncate text-[10.5px] font-medium text-[var(--success-text)]"
@@ -983,16 +1046,18 @@ export function AppListView({
                         )}
                       </div>
 
-                      {/* Install Date */}
-                      <div
-                        className={`num-tabular truncate text-[12px] ${
-                          app.installDate
-                            ? "text-[var(--text-secondary)]"
-                            : "text-[var(--text-tertiary)]"
-                        }`}
-                      >
-                        {app.installDate || "-"}
-                      </div>
+                      {/* Install Date (hidden when Inspector is open or container < 720px) */}
+                      {!hasInspector && (
+                        <div
+                          className={`hidden num-tabular truncate text-[12px] @[720px]:block ${
+                            app.installDate
+                              ? "text-[var(--text-secondary)]"
+                              : "text-[var(--text-tertiary)]"
+                          }`}
+                        >
+                          {app.installDate || "-"}
+                        </div>
+                      )}
 
                       {/* Size + 3px Ultra-Thin Neutral Progress Bar (Log Scaled) */}
                       <div className="flex flex-col items-end justify-center">
@@ -1015,15 +1080,19 @@ export function AppListView({
                         )}
                       </div>
 
-                      {/* Hover-Reveal Quick Actions (hidden at rest, smooth fade on row hover) */}
+                      {/* Quick Actions (visible on selected row, smooth hover/focus reveal on others) */}
                       <div
-                        className="flex items-center justify-end gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
+                        className={`flex items-center justify-end gap-1 transition-opacity duration-150 ${
+                          isSelected
+                            ? "opacity-100"
+                            : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                        }`}
                         onClick={(e) => e.stopPropagation()}
                       >
                         <button
                           type="button"
                           onClick={() => onUninstall(app, false)}
-                          className="ui-btn-danger-ghost h-7 px-2.5 text-[12px]"
+                          className="ui-btn-danger-ghost h-7 shrink-0 whitespace-nowrap px-2.5 text-[12px]"
                         >
                           {dict.appList.uninstall}
                         </button>
@@ -1033,7 +1102,7 @@ export function AppListView({
                             onClick={() => handleOpenFolder(app.installLocation)}
                             title={revealFolderLabel}
                             aria-label={revealFolderLabel}
-                            className="ui-btn-ghost h-7 w-7 p-0"
+                            className="ui-btn-ghost h-7 w-7 shrink-0 p-0"
                           >
                             <FolderOpen
                               className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
@@ -1089,7 +1158,7 @@ export function AppListView({
             </div>
 
             {/* Action Buttons */}
-            {wingetUpdates[selectedApp.id] && (
+            {showPackageUpdates && wingetUpdates[selectedApp.id] && (
               <div className="mt-4 rounded-[12px] border border-[var(--success-border)] bg-[var(--success-bg)] p-3">
                 <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--success-text)]">
                   <span>{dict.winget.availableVersion}</span>

@@ -1,6 +1,7 @@
 import type {
   AppFilterMode,
   AppSortField,
+  AppSourceFilter,
   Arch,
   DevCacheFilterMode,
   DevCacheItem,
@@ -71,17 +72,81 @@ function matchesMultiTokenQuery(app: InstalledApp, tokens: string[]): boolean {
   return tokens.every((tok) => hay.includes(tok));
 }
 
+export interface AppSourceCounts {
+  all: number;
+  direct: number;
+  appStore: number;
+  homebrew: number;
+  packageManager: number;
+}
+
+export function matchesAppSource(app: InstalledApp, sourceFilter: AppSourceFilter): boolean {
+  switch (sourceFilter) {
+    case "all":
+      return true;
+    case "appStore":
+      return app.kind === "storeApp";
+    case "homebrew":
+      return app.kind !== "storeApp" && app.packageManager === "homebrew";
+    case "packageManager":
+      return (
+        app.kind !== "storeApp" &&
+        Boolean(app.packageManager && app.packageManager !== "none")
+      );
+    case "direct":
+      return (
+        app.kind !== "storeApp" &&
+        (!app.packageManager || app.packageManager === "none")
+      );
+  }
+}
+
+export function computeAppSourceCounts(
+  apps: InstalledApp[],
+  options: {
+    showSystemComponents: boolean;
+    showWindowsUpdates: boolean;
+  },
+): AppSourceCounts {
+  const counts: AppSourceCounts = {
+    all: 0,
+    direct: 0,
+    appStore: 0,
+    homebrew: 0,
+    packageManager: 0,
+  };
+
+  for (const app of apps) {
+    if (!options.showSystemComponents && app.isSystemComponent) continue;
+    if (!options.showWindowsUpdates && app.isWindowsUpdate) continue;
+
+    counts.all++;
+    if (app.kind === "storeApp") {
+      counts.appStore++;
+    } else if (app.packageManager && app.packageManager !== "none") {
+      counts.packageManager++;
+      if (app.packageManager === "homebrew") {
+        counts.homebrew++;
+      }
+    } else {
+      counts.direct++;
+    }
+  }
+
+  return counts;
+}
+
 export function computeFilterCounts(
   apps: InstalledApp[],
   options: {
-    storeOnly: boolean;
-    includeStoreInApps?: boolean;
+    sourceFilter?: AppSourceFilter;
     query: string;
     showSystemComponents: boolean;
     showWindowsUpdates: boolean;
     updatableAppIds?: Set<string>;
   },
 ): Record<AppFilterMode, number> {
+  const sourceFilter = options.sourceFilter ?? "all";
   const tokens = options.query
     .trim()
     .toLowerCase()
@@ -90,7 +155,6 @@ export function computeFilterCounts(
 
   const counts: Record<AppFilterMode, number> = {
     all: 0,
-    appStore: 0,
     updatable: 0,
     recent: 0,
     large: 0,
@@ -99,9 +163,7 @@ export function computeFilterCounts(
   };
 
   for (const app of apps) {
-    if (options.storeOnly) {
-      if (app.kind !== "storeApp") continue;
-    } else if (!options.includeStoreInApps && app.kind === "storeApp") {
+    if (!matchesAppSource(app, sourceFilter)) {
       continue;
     }
     if (!matchesMultiTokenQuery(app, tokens)) {
@@ -118,7 +180,6 @@ export function computeFilterCounts(
 
     if (visibleInStandard) {
       counts.all++;
-      if (app.kind === "storeApp") counts.appStore++;
       if (options.updatableAppIds?.has(app.id)) counts.updatable++;
       if (isRecentDate(app.installDate, 30)) counts.recent++;
       if (app.estimatedSizeKb >= 100 * 1024) counts.large++;
@@ -132,8 +193,7 @@ export function computeFilterCounts(
 export function filterAndSortApps(
   apps: InstalledApp[],
   options: {
-    storeOnly: boolean;
-    includeStoreInApps?: boolean;
+    sourceFilter?: AppSourceFilter;
     query: string;
     filterMode: AppFilterMode;
     sortField: AppSortField;
@@ -143,6 +203,7 @@ export function filterAndSortApps(
     updatableAppIds?: Set<string>;
   },
 ): InstalledApp[] {
+  const sourceFilter = options.sourceFilter ?? "all";
   const tokens = options.query
     .trim()
     .toLowerCase()
@@ -150,9 +211,7 @@ export function filterAndSortApps(
     .filter(Boolean);
 
   const filtered = apps.filter((app) => {
-    if (options.storeOnly) {
-      if (app.kind !== "storeApp") return false;
-    } else if (!options.includeStoreInApps && app.kind === "storeApp") {
+    if (!matchesAppSource(app, sourceFilter)) {
       return false;
     }
 
@@ -163,9 +222,6 @@ export function filterAndSortApps(
       if (!options.showWindowsUpdates && app.isWindowsUpdate) return false;
     }
 
-    if (options.filterMode === "appStore" && app.kind !== "storeApp") {
-      return false;
-    }
     if (options.filterMode === "updatable" && !options.updatableAppIds?.has(app.id)) {
       return false;
     }

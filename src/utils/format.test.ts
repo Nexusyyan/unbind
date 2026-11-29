@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { getDict } from "../i18n";
 import {
+  computeAppSourceCounts,
   computeFilterCounts,
   filterAndSortApps,
   filterDevCacheItems,
@@ -9,6 +10,7 @@ import {
   formatInactiveDays,
   formatSizeKb,
   isRecentDate,
+  matchesAppSource,
 } from "./format";
 import { formatLeftoverReason } from "./leftoverReason";
 import type { DevCacheItem, InstalledApp, LeftoverItem } from "../types";
@@ -219,9 +221,26 @@ describe("format utilities", () => {
     expect(isRecentDate("2025-01-10", 30, ref)).toBe(false);
   });
 
-  it("filters and sorts apps with multi-token query, counts, and macOS appStore pill", () => {
+  it("filters and sorts apps with multi-token query, source sub-menus, and counts", () => {
+    const sourceCounts = computeAppSourceCounts(sampleApps, {
+      showSystemComponents: false,
+      showWindowsUpdates: false,
+    });
+    expect(sourceCounts.all).toBe(4);
+    expect(sourceCounts.direct).toBe(1);
+    expect(sourceCounts.appStore).toBe(1);
+    expect(sourceCounts.homebrew).toBe(1);
+    expect(sourceCounts.packageManager).toBe(2);
+
+    expect(matchesAppSource(sampleApps[0], "packageManager")).toBe(true);
+    expect(matchesAppSource(sampleApps[0], "direct")).toBe(false);
+    expect(matchesAppSource(sampleApps[1], "direct")).toBe(true);
+    expect(matchesAppSource(sampleApps[2], "appStore")).toBe(true);
+    expect(matchesAppSource(sampleApps[3], "homebrew")).toBe(true);
+    expect(matchesAppSource(sampleApps[3], "direct")).toBe(false);
+
     const large = filterAndSortApps(sampleApps, {
-      storeOnly: false,
+      sourceFilter: "all",
       query: "",
       filterMode: "large",
       sortField: "size",
@@ -229,11 +248,11 @@ describe("format utilities", () => {
       showSystemComponents: false,
       showWindowsUpdates: false,
     });
-    expect(large).toHaveLength(2);
-    expect(large[0].id).toBe("2");
+    expect(large).toHaveLength(3);
+    expect(large[0].id).toBe("3");
 
     const broken = filterAndSortApps(sampleApps, {
-      storeOnly: false,
+      sourceFilter: "direct",
       query: "",
       filterMode: "broken",
       sortField: "name",
@@ -245,7 +264,7 @@ describe("format utilities", () => {
     expect(broken[0].name).toBe("Heavy Game Engine");
 
     const multiToken = filterAndSortApps(sampleApps, {
-      storeOnly: false,
+      sourceFilter: "packageManager",
       query: "igor scoop",
       filterMode: "all",
       sortField: "name",
@@ -257,8 +276,7 @@ describe("format utilities", () => {
     expect(multiToken[0].id).toBe("1");
 
     const bundleQuery = filterAndSortApps(sampleApps, {
-      storeOnly: false,
-      includeStoreInApps: true,
+      sourceFilter: "all",
       query: "com.apple.dt.xcode",
       filterMode: "all",
       sortField: "name",
@@ -269,23 +287,30 @@ describe("format utilities", () => {
     expect(bundleQuery).toHaveLength(1);
     expect(bundleQuery[0].id).toBe("3");
 
-    const macCounts = computeFilterCounts(sampleApps, {
-      storeOnly: false,
-      includeStoreInApps: true,
+    const allCounts = computeFilterCounts(sampleApps, {
+      sourceFilter: "all",
       query: "",
       showSystemComponents: false,
       showWindowsUpdates: false,
       updatableAppIds: new Set(["1", "4"]),
     });
-    expect(macCounts.all).toBe(4);
-    expect(macCounts.appStore).toBe(1);
-    expect(macCounts.updatable).toBe(2);
+    expect(allCounts.all).toBe(4);
+    expect(allCounts.updatable).toBe(2);
+
+    const brewCounts = computeFilterCounts(sampleApps, {
+      sourceFilter: "homebrew",
+      query: "",
+      showSystemComponents: false,
+      showWindowsUpdates: false,
+      updatableAppIds: new Set(["1", "4"]),
+    });
+    expect(brewCounts.all).toBe(1);
+    expect(brewCounts.updatable).toBe(1);
 
     const appStoreOnly = filterAndSortApps(sampleApps, {
-      storeOnly: false,
-      includeStoreInApps: true,
+      sourceFilter: "appStore",
       query: "",
-      filterMode: "appStore",
+      filterMode: "all",
       sortField: "name",
       sortDesc: false,
       showSystemComponents: false,
@@ -293,6 +318,18 @@ describe("format utilities", () => {
     });
     expect(appStoreOnly).toHaveLength(1);
     expect(appStoreOnly[0].id).toBe("3");
+
+    const homebrewOnly = filterAndSortApps(sampleApps, {
+      sourceFilter: "homebrew",
+      query: "",
+      filterMode: "all",
+      sortField: "name",
+      sortDesc: false,
+      showSystemComponents: false,
+      showWindowsUpdates: false,
+    });
+    expect(homebrewOnly).toHaveLength(1);
+    expect(homebrewOnly[0].id).toBe("4");
   });
 
   it("filters developer caches by mode, staleness, size, safety, and query", () => {

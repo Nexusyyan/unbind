@@ -1,25 +1,30 @@
+import { useState } from "react";
 import {
   Activity,
+  AppWindow,
   ArchiveRestore,
+  ChevronDown,
   HardDrive,
   Layers,
+  Package,
   Settings,
   ShoppingBag,
   Wrench,
 } from "lucide-react";
 import type { Dict } from "../i18n";
-import type { NavTab, SystemStatus } from "../types";
-import { formatBytes, formatSizeKb } from "../utils/format";
-import { isMacPlatform, resolveCapabilities } from "../utils/platform";
+import type { AppSourceFilter, NavTab, SystemStatus } from "../types";
+import { formatBytes, formatSizeKb, type AppSourceCounts } from "../utils/format";
+import { isMacPlatform } from "../utils/platform";
 
 interface SidebarProps {
   dict: Dict;
   status: SystemStatus | null;
   activeTab: NavTab;
+  appSourceFilter: AppSourceFilter;
   onSelectTab: (tab: NavTab) => void;
+  onSelectAppSource: (source: AppSourceFilter) => void;
   counts: {
-    apps: number;
-    store: number;
+    apps: AppSourceCounts;
     tools: number;
     traces: number;
     activeTracks: number;
@@ -35,7 +40,9 @@ export function Sidebar({
   dict,
   status,
   activeTab,
+  appSourceFilter,
   onSelectTab,
+  onSelectAppSource,
   counts,
   devCacheBytes,
   devCacheScanning = false,
@@ -43,35 +50,62 @@ export function Sidebar({
   resolvingSizes = false,
 }: SidebarProps) {
   const isMac = isMacPlatform(status);
-  const capabilities = resolveCapabilities(status);
-  const showSeparateStoreTab = capabilities.hasSeparateStoreTab;
+  const [appsExpanded, setAppsExpanded] = useState(true);
 
-  const mainItems: Array<{
+  const sourceSubItems: Array<{
+    id: AppSourceFilter;
+    label: string;
+    icon: typeof AppWindow;
+    count: number;
+  }> = isMac
+    ? [
+        {
+          id: "direct",
+          label: dict.nav.sourceDirectMac,
+          icon: AppWindow,
+          count: counts.apps.direct,
+        },
+        {
+          id: "appStore",
+          label: dict.nav.sourceAppStore,
+          icon: ShoppingBag,
+          count: counts.apps.appStore,
+        },
+        {
+          id: "homebrew",
+          label: dict.nav.sourceHomebrew,
+          icon: Package,
+          count: counts.apps.homebrew,
+        },
+      ]
+    : [
+        {
+          id: "direct",
+          label: dict.nav.sourceDirectWin,
+          icon: AppWindow,
+          count: counts.apps.direct,
+        },
+        {
+          id: "appStore",
+          label: dict.nav.sourceStoreWin,
+          icon: ShoppingBag,
+          count: counts.apps.appStore,
+        },
+        {
+          id: "packageManager",
+          label: dict.nav.sourcePackageManagers,
+          icon: Package,
+          count: counts.apps.packageManager,
+        },
+      ];
+
+  const secondaryMainItems: Array<{
     id: NavTab;
     label: string;
     icon: typeof Layers;
     badgeText?: string;
     pulse?: boolean;
   }> = [
-    {
-      id: "apps",
-      label: dict.nav.apps,
-      icon: Layers,
-      badgeText:
-        (showSeparateStoreTab ? counts.apps : counts.apps + counts.store) > 0
-          ? String(showSeparateStoreTab ? counts.apps : counts.apps + counts.store)
-          : undefined,
-    },
-    ...(showSeparateStoreTab
-      ? [
-          {
-            id: "store" as NavTab,
-            label: dict.nav.store,
-            icon: ShoppingBag,
-            badgeText: counts.store > 0 ? String(counts.store) : undefined,
-          },
-        ]
-      : []),
     {
       id: "devcache",
       label: dict.nav.devcache,
@@ -102,6 +136,9 @@ export function Sidebar({
       badgeText: counts.backups > 0 ? String(counts.backups) : undefined,
     },
   ];
+
+  const appsAllActive = activeTab === "apps" && appSourceFilter === "all";
+  const appsChildActive = activeTab === "apps" && appSourceFilter !== "all";
 
   const renderNavButton = (item: {
     id: NavTab;
@@ -156,7 +193,107 @@ export function Sidebar({
 
   return (
     <aside className="flex w-[222px] shrink-0 flex-col justify-between bg-[var(--bg-sidebar)] px-2.5 pt-2 pb-3 select-none">
-      <nav className="flex flex-col gap-0.5">{mainItems.map(renderNavButton)}</nav>
+      <nav className="flex flex-col gap-0.5">
+        {/* Primary Installed Apps item + indented source sub-menu */}
+        <div className="flex flex-col">
+          <div
+            className={`group flex w-full items-center rounded-[9px] pr-2.5 transition-colors duration-150 ${
+              appsAllActive
+                ? "bg-[var(--bg-selected)] text-[var(--text-primary)]"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => onSelectAppSource("all")}
+              className={`flex min-w-0 flex-1 items-center gap-2.5 py-[7px] pl-2.5 pr-1 text-left text-[13px] cursor-pointer ${
+                appsAllActive || appsChildActive
+                  ? "font-medium text-[var(--text-primary)]"
+                  : "font-normal"
+              }`}
+            >
+              <Layers
+                className={`h-[15px] w-[15px] shrink-0 transition-colors duration-150 ${
+                  appsAllActive || appsChildActive
+                    ? "text-[var(--text-primary)]"
+                    : "text-[var(--text-tertiary)] group-hover:text-[var(--text-secondary)]"
+                }`}
+                strokeWidth={1.5}
+              />
+              <span className="truncate">{dict.nav.apps}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAppsExpanded((v) => !v)}
+              aria-expanded={appsExpanded}
+              aria-label={dict.nav.toggleSources}
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-[var(--text-tertiary)] transition-colors duration-150 hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <ChevronDown
+                className={`h-3 w-3 transition-transform duration-150 ${
+                  appsExpanded ? "rotate-0" : "-rotate-90"
+                }`}
+                strokeWidth={1.5}
+              />
+            </button>
+
+            {counts.apps.all > 0 && (
+              <span
+                className={`num-tabular ml-1 shrink-0 text-[11.5px] ${
+                  appsAllActive ? "text-[var(--text-secondary)]" : "text-[var(--text-tertiary)]"
+                }`}
+              >
+                {counts.apps.all}
+              </span>
+            )}
+          </div>
+
+          {appsExpanded && (
+            <div className="mt-0.5 mb-1 ml-3.5 flex flex-col gap-0.5 border-l border-[var(--border-hairline)] pl-2">
+              {sourceSubItems.map((sub) => {
+                const SubIcon = sub.icon;
+                const subActive = activeTab === "apps" && appSourceFilter === sub.id;
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => onSelectAppSource(sub.id)}
+                    className={`group flex w-full items-center justify-between rounded-[8px] px-2.5 py-[5px] text-left text-[12px] transition-colors duration-150 cursor-pointer ${
+                      subActive
+                        ? "bg-[var(--bg-selected)] font-medium text-[var(--text-primary)]"
+                        : "font-normal text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <SubIcon
+                        className={`h-[13.5px] w-[13.5px] shrink-0 transition-colors duration-150 ${
+                          subActive
+                            ? "text-[var(--text-primary)]"
+                            : "text-[var(--text-tertiary)] group-hover:text-[var(--text-secondary)]"
+                        }`}
+                        strokeWidth={1.5}
+                      />
+                      <span className="truncate">{sub.label}</span>
+                    </span>
+                    {sub.count > 0 && (
+                      <span
+                        className={`num-tabular ml-2 shrink-0 text-[11px] ${
+                          subActive ? "text-[var(--text-secondary)]" : "text-[var(--text-tertiary)]"
+                        }`}
+                      >
+                        {sub.count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {secondaryMainItems.map(renderNavButton)}
+      </nav>
 
       <div className="pt-2">
         {renderNavButton({ id: "settings", label: dict.nav.settings, icon: Settings })}
@@ -175,7 +312,7 @@ export function Sidebar({
           </div>
           <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-tertiary)]">
             <span className="num-tabular">
-              {counts.apps + counts.store} {dict.status.programs}
+              {counts.apps.all} {dict.status.programs}
             </span>
             {resolvingSizes && (
               <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--text-tertiary)]">

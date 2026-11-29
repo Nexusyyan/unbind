@@ -42,6 +42,13 @@ describe("bilingual i18n dictionaries", () => {
     const zhDict = getDict("zh-CN");
 
     expect(enDict.nav.devcache).not.toEqual(zhDict.nav.devcache);
+    expect(enDict.nav.sourceDirectMac).not.toEqual(zhDict.nav.sourceDirectMac);
+    expect(enDict.nav.sourceDirectWin).not.toEqual(zhDict.nav.sourceDirectWin);
+    expect(enDict.nav.sourcePackageManagers).not.toEqual(zhDict.nav.sourcePackageManagers);
+    expect(enDict.nav.toggleSources).not.toEqual(zhDict.nav.toggleSources);
+    expect(enDict.nav.sourceAppStore.trim().length).toBeGreaterThan(0);
+    expect(enDict.nav.sourceStoreWin.trim().length).toBeGreaterThan(0);
+    expect(enDict.nav.sourceHomebrew.trim().length).toBeGreaterThan(0);
     expect(enDict.devCache.title).not.toEqual(zhDict.devCache.title);
     expect(enDict.devCache.cleanSelected).not.toEqual(zhDict.devCache.cleanSelected);
     expect(enDict.homebrew.upgradeAction).not.toEqual(zhDict.homebrew.upgradeAction);
