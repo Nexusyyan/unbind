@@ -366,6 +366,7 @@ jobs:
       - name: Generate unified SHA256SUMS and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           WIN_TAG: ${{ needs.build-windows.outputs.tag }}
           MAC_TAG: ${{ needs.build-macos.outputs.tag }}
           PORTABLE_ZIP: ${{ needs.build-windows.outputs.portable_zip }}
