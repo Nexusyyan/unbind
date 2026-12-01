@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-windows:
     name: Build Windows Release (x86_64)
@@ -38,24 +42,37 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content -Raw -Path 'Cargo.toml'
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVersion = $Matches[1]
+          } else {
+            throw 'Failed to read version from Cargo.toml'
+          }
+
+          $packageVersion = (Get-Content -Raw -Path 'package.json' | ConvertFrom-Json).version
+          $tauriVersion = (Get-Content -Raw -Path 'src-tauri/tauri.conf.json' | ConvertFrom-Json).version
+          if ($cargoVersion -ne $packageVersion -or $cargoVersion -ne $tauriVersion) {
+            throw "Manifest version mismatch: Cargo.toml=$cargoVersion, package.json=$packageVersion, tauri.conf.json=$tauriVersion"
+          }
+
           if ($env:GITHUB_EVENT_NAME -eq 'push') {
             $tag = $env:GITHUB_REF_NAME
           } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
             $tag = $env:INPUT_TAG.Trim()
           } else {
-            $cargoToml = Get-Content -Raw -Path 'Cargo.toml'
-            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
-              $tag = "v$($Matches[1])"
-            } else {
-              throw 'Failed to read version from Cargo.toml'
-            }
+            $tag = "v$cargoVersion"
           }
 
           if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
             throw "Invalid release tag '$tag'. Expected format like v0.6.0"
           }
 
-          Write-Host "Resolved release tag: $tag"
+          $expectedTag = "v$cargoVersion"
+          if ($tag -ne $expectedTag -and -not $tag.StartsWith("$expectedTag-")) {
+            throw "Release tag '$tag' does not match manifest version '$cargoVersion' (expected '$expectedTag')"
+          }
+
+          Write-Host "Resolved release tag: $tag (manifests aligned at $cargoVersion)"
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Setup pnpm
@@ -71,11 +88,12 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "unbind-win-release"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install frontend dependencies
         run: |
@@ -116,17 +134,13 @@ jobs:
           $script | node -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run quality gates
+      - name: Run fast pre-release checks
+        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
+        # pnpm tauri build runs beforeBuildCommand ("pnpm build") automatically.
         run: |
           pnpm typecheck
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --workspace --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build single-file release executable
@@ -208,17 +222,25 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          CARGO_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "${CARGO_VERSION}" ]]; then
+            echo "Failed to read version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          PKG_VERSION="$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')"
+          TAURI_VERSION="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
+          if [[ "${CARGO_VERSION}" != "${PKG_VERSION}" || "${CARGO_VERSION}" != "${TAURI_VERSION}" ]]; then
+            echo "Manifest version mismatch: Cargo.toml=${CARGO_VERSION}, package.json=${PKG_VERSION}, tauri.conf.json=${TAURI_VERSION}" >&2
+            exit 1
+          fi
+
           if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             TAG="${GITHUB_REF_NAME}"
           elif [[ -n "${INPUT_TAG:-}" ]]; then
             TAG="$(printf '%s' "${INPUT_TAG}" | tr -d '[:space:]')"
           else
-            VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
-            if [[ -z "${VERSION}" ]]; then
-              echo "Failed to read version from Cargo.toml" >&2
-              exit 1
-            fi
-            TAG="v${VERSION}"
+            TAG="v${CARGO_VERSION}"
           fi
 
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
@@ -226,7 +248,13 @@ jobs:
             exit 1
           fi
 
-          echo "Resolved release tag: ${TAG}"
+          EXPECTED_TAG="v${CARGO_VERSION}"
+          if [[ "${TAG}" != "${EXPECTED_TAG}" && "${TAG}" != "${EXPECTED_TAG}-"* ]]; then
+            echo "Release tag '${TAG}' does not match manifest version '${CARGO_VERSION}' (expected '${EXPECTED_TAG}')" >&2
+            exit 1
+          fi
+
+          echo "Resolved release tag: ${TAG} (manifests aligned at ${CARGO_VERSION})"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Setup pnpm
@@ -242,11 +270,12 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "unbind-macos-arm64"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -283,13 +312,12 @@ jobs:
           console.log("OK: all source files are pure 7-bit ASCII");
           EOF
 
-      - name: Run quality gates
+      - name: Run fast pre-release checks
+        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
+        # pnpm tauri build runs beforeBuildCommand ("pnpm build") automatically.
         run: |
           pnpm typecheck
           pnpm test
-          pnpm build
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
 
       - name: Build macOS app bundle
         run: pnpm tauri build --bundles app
