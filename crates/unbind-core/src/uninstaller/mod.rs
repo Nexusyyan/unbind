@@ -7,7 +7,7 @@ use crate::discovery::appx::remove_appx_package;
 use crate::models::{
     CleanupItemResult, CleanupOptions, CleanupReport, CoreError, CoreResult, InstalledApp,
     LeftoverItem, LeftoverKind, RegistryBackupExportResult, RegistryBackupItemStatus,
-    UninstallExecutionResult,
+    UninstallExecutionResult, UninstallOutcome,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::models::AppKind;
@@ -19,6 +19,116 @@ use crate::safety::{create_system_restore_point, delete_fs_item, delete_registry
 use crate::unlocker::{find_locking_processes, terminate_processes};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+fn is_inno_setup_command(command_line: Option<&str>) -> bool {
+    let Some(cmd) = command_line else {
+        return false;
+    };
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("unins0") || lower.contains("inno")
+}
+
+/// Classify a native uninstaller execution into a canonical outcome shared by single and batch
+/// uninstall workflows. Only `Succeeded` and `RebootRequired` allow automatic leftover scanning.
+pub fn classify_uninstall_outcome(
+    launched: bool,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    still_running: bool,
+    command_line: Option<&str>,
+) -> UninstallOutcome {
+    if !launched {
+        return UninstallOutcome::Failed;
+    }
+    if timed_out || still_running {
+        return UninstallOutcome::StillRunning;
+    }
+    let Some(code) = exit_code else {
+        return UninstallOutcome::Failed;
+    };
+
+    // Win32 STILL_ACTIVE (259) indicates process has not terminated.
+    if code == 259 {
+        return UninstallOutcome::StillRunning;
+    }
+
+    match code {
+        0 => UninstallOutcome::Succeeded,
+        // Standard Windows Installer / WiX Burn / InstallShield reboot-required success codes:
+        // 3010 = ERROR_SUCCESS_REBOOT_REQUIRED
+        // 1641 = ERROR_SUCCESS_REBOOT_INITIATED
+        // 3011 = ERROR_SUCCESS_RESTART_REQUIRED
+        3010 | 1641 | 3011 => UninstallOutcome::RebootRequired,
+        // Standard user cancellation codes:
+        // 1602 = ERROR_INSTALL_USEREXIT
+        // 1223 = ERROR_CANCELLED
+        // -2147023673 = 0x800704C7 (HRESULT_FROM_WIN32(ERROR_CANCELLED))
+        // -2147023294 = 0x80070642 (HRESULT_FROM_WIN32(ERROR_INSTALL_USEREXIT))
+        // -1073741510 = 0xC000013A (STATUS_CONTROL_C_EXIT)
+        1602 | 1223 | -2147023673 | -2147023294 | -1073741510 => UninstallOutcome::Cancelled,
+        // Inno Setup user cancel codes (2 = cancel before uninstall, 5 = cancel during uninstall)
+        2 | 5 if is_inno_setup_command(command_line) => UninstallOutcome::Cancelled,
+        _ => UninstallOutcome::Failed,
+    }
+}
+
+pub fn build_uninstall_execution_result(
+    launched: bool,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    still_running: bool,
+    command_line: Option<&str>,
+    custom_message: Option<String>,
+) -> UninstallExecutionResult {
+    let outcome = classify_uninstall_outcome(
+        launched,
+        exit_code,
+        timed_out,
+        still_running,
+        command_line,
+    );
+    let can_scan_leftovers = matches!(
+        outcome,
+        UninstallOutcome::Succeeded | UninstallOutcome::RebootRequired
+    );
+    let message = custom_message.unwrap_or_else(|| match outcome {
+        UninstallOutcome::Succeeded => format!(
+            "Uninstaller completed successfully (exit code {})",
+            exit_code.unwrap_or(0)
+        ),
+        UninstallOutcome::RebootRequired => format!(
+            "Uninstaller completed and requires a system reboot (exit code {})",
+            exit_code.unwrap_or(3010)
+        ),
+        UninstallOutcome::Cancelled => match exit_code {
+            Some(code) => format!("Uninstaller was cancelled by the user (exit code {})", code),
+            None => "Uninstaller was cancelled by the user".to_string(),
+        },
+        UninstallOutcome::StillRunning => {
+            if timed_out {
+                "Uninstaller timed out and may still be running".to_string()
+            } else {
+                format!(
+                    "Uninstaller is still running (exit code {})",
+                    exit_code.unwrap_or(259)
+                )
+            }
+        }
+        UninstallOutcome::Failed => match exit_code {
+            Some(code) => format!("Uninstaller failed with exit code {}", code),
+            None => "Uninstaller failed to complete".to_string(),
+        },
+    });
+
+    UninstallExecutionResult {
+        launched,
+        exit_code,
+        timed_out,
+        outcome,
+        can_scan_leftovers,
+        message,
+    }
+}
 
 /// Run an application's native uninstaller (Win32/MSI/Store on Windows, Homebrew Cask / review flow on macOS).
 #[cfg(not(target_os = "macos"))]
@@ -33,12 +143,14 @@ pub fn run_native_uninstaller(
             ));
         }
         remove_appx_package(&app.package_full_name)?;
-        return Ok(UninstallExecutionResult {
-            launched: true,
-            exit_code: Some(0),
-            timed_out: false,
-            message: format!("Removed Store package {}", app.name),
-        });
+        return Ok(build_uninstall_execution_result(
+            true,
+            Some(0),
+            false,
+            false,
+            None,
+            Some(format!("Removed Store package {}", app.name)),
+        ));
     }
 
     let raw_cmd = if quiet && !app.quiet_uninstall_string.trim().is_empty() {
@@ -100,12 +212,14 @@ pub fn run_native_uninstaller(
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if output.status.success() {
-                    return Ok(UninstallExecutionResult {
-                        launched: true,
-                        exit_code,
-                        timed_out: false,
-                        message: format!("Uninstalled Homebrew Cask '{}'", token),
-                    });
+                    return Ok(build_uninstall_execution_result(
+                        true,
+                        exit_code.or(Some(0)),
+                        false,
+                        false,
+                        None,
+                        Some(format!("Uninstalled Homebrew Cask '{}'", token)),
+                    ));
                 }
                 let lower_err = stderr.to_ascii_lowercase();
                 if lower_err.contains("permission denied") || lower_err.contains("sudo") {
@@ -121,25 +235,29 @@ pub fn run_native_uninstaller(
                     .unwrap_or("brew uninstall exited with non-zero status")
                     .trim()
                     .to_string();
-                return Ok(UninstallExecutionResult {
-                    launched: true,
-                    exit_code,
-                    timed_out: false,
-                    message: summary,
-                });
+                return Ok(build_uninstall_execution_result(
+                    true,
+                    exit_code.or(Some(1)),
+                    false,
+                    false,
+                    None,
+                    Some(summary),
+                ));
             }
         }
     }
 
-    Ok(UninstallExecutionResult {
-        launched: true,
-        exit_code: Some(0),
-        timed_out: false,
-        message: format!(
+    Ok(build_uninstall_execution_result(
+        true,
+        Some(0),
+        false,
+        false,
+        None,
+        Some(format!(
             "Ready to remove {} and review macOS leftovers",
             app.name
-        ),
-    })
+        )),
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -280,7 +398,7 @@ pub fn run_command_with_job_tree_wait(
         };
         let _ = CloseHandle(pi.hProcess);
 
-        // If job tracking succeeded, wait briefly for detached child uninstallers (Inno/NSIS %TEMP% copies) to finish.
+        let mut still_running = timed_out;
         if job_attached && !timed_out {
             if let Some(j) = job {
                 // Brief grace period to let child spawn register.
@@ -288,6 +406,7 @@ pub fn run_command_with_job_tree_wait(
                 loop {
                     if Instant::now() >= deadline {
                         timed_out = true;
+                        still_running = true;
                         break;
                     }
                     let active_count = query_job_process_count(j);
@@ -303,16 +422,14 @@ pub fn run_command_with_job_tree_wait(
             let _ = CloseHandle(j);
         }
 
-        Ok(UninstallExecutionResult {
-            launched: true,
+        Ok(build_uninstall_execution_result(
+            true,
             exit_code,
             timed_out,
-            message: if timed_out {
-                "Uninstaller timed out while still running".to_string()
-            } else {
-                format!("Uninstaller exited with code {:?}", exit_code.unwrap_or(0))
-            },
-        })
+            still_running,
+            Some(&expanded),
+            None,
+        ))
     }
 }
 
@@ -321,13 +438,13 @@ unsafe fn query_job_process_count(job: windows::Win32::Foundation::HANDLE) -> u3
     use windows::Win32::System::JobObjects::{
         JobObjectBasicProcessIdList, QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     };
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u64; 512];
     let mut ret_len = 0u32;
     let res = QueryInformationJobObject(
         job,
         JobObjectBasicProcessIdList,
         buf.as_mut_ptr() as *mut _,
-        buf.len() as u32,
+        std::mem::size_of_val(&buf) as u32,
         Some(&mut ret_len),
     );
     if res.is_ok() {
@@ -340,15 +457,17 @@ unsafe fn query_job_process_count(job: windows::Win32::Foundation::HANDLE) -> u3
 
 #[cfg(not(windows))]
 pub fn run_command_with_job_tree_wait(
-    _command_line: &str,
+    command_line: &str,
     _timeout_secs: u64,
 ) -> CoreResult<UninstallExecutionResult> {
-    Ok(UninstallExecutionResult {
-        launched: true,
-        exit_code: Some(0),
-        timed_out: false,
-        message: "Mock exited".to_string(),
-    })
+    Ok(build_uninstall_execution_result(
+        true,
+        Some(0),
+        false,
+        false,
+        Some(command_line),
+        Some("Mock exited".to_string()),
+    ))
 }
 
 /// Safely execute cleanup of user-selected leftover items with optional `.reg` backup,
@@ -824,6 +943,109 @@ mod tests {
             let hkcu = RegKey::predef(HKEY_CURRENT_USER);
             let _ = hkcu.delete_subkey_all(&self.0);
         }
+    }
+
+    #[test]
+    fn test_classify_uninstall_outcome_codes_and_timeout() {
+        // Success and reboot-required vendor codes
+        let ok = build_uninstall_execution_result(true, Some(0), false, false, None, None);
+        assert_eq!(ok.outcome, UninstallOutcome::Succeeded);
+        assert!(ok.can_scan_leftovers);
+        assert!(ok.is_success());
+
+        for code in [3010, 1641, 3011] {
+            let reboot =
+                build_uninstall_execution_result(true, Some(code), false, false, None, None);
+            assert_eq!(reboot.outcome, UninstallOutcome::RebootRequired);
+            assert!(reboot.can_scan_leftovers);
+            assert!(reboot.is_success());
+        }
+
+        // User cancellation codes (MSI 1602, Win32 1223, HRESULT variants, Inno Setup 2/5)
+        for code in [1602, 1223, -2147023673, -2147023294] {
+            let cancelled =
+                build_uninstall_execution_result(true, Some(code), false, false, None, None);
+            assert_eq!(cancelled.outcome, UninstallOutcome::Cancelled);
+            assert!(!cancelled.can_scan_leftovers);
+            assert!(!cancelled.is_success());
+        }
+
+        let inno_cancel = build_uninstall_execution_result(
+            true,
+            Some(2),
+            false,
+            false,
+            Some("\"C:\\Apps\\Demo\\unins000.exe\""),
+            None,
+        );
+        assert_eq!(inno_cancel.outcome, UninstallOutcome::Cancelled);
+        assert!(!inno_cancel.can_scan_leftovers);
+
+        // Generic non-Inno exit code 2 or 1603 must be Failed
+        let generic_fail = build_uninstall_execution_result(
+            true,
+            Some(2),
+            false,
+            false,
+            Some("C:\\Apps\\Demo\\uninstall.exe"),
+            None,
+        );
+        assert_eq!(generic_fail.outcome, UninstallOutcome::Failed);
+        assert!(!generic_fail.can_scan_leftovers);
+
+        let msi_fail = build_uninstall_execution_result(true, Some(1603), false, false, None, None);
+        assert_eq!(msi_fail.outcome, UninstallOutcome::Failed);
+        assert!(!msi_fail.can_scan_leftovers);
+
+        // Timeout / StillRunning must block leftover scanning even if root had exit code 0
+        let timed_out = build_uninstall_execution_result(true, Some(0), true, true, None, None);
+        assert_eq!(timed_out.outcome, UninstallOutcome::StillRunning);
+        assert!(!timed_out.can_scan_leftovers);
+
+        let still_active =
+            build_uninstall_execution_result(true, Some(259), false, false, None, None);
+        assert_eq!(still_active.outcome, UninstallOutcome::StillRunning);
+        assert!(!still_active.can_scan_leftovers);
+
+        // Not launched -> Failed
+        let not_launched = build_uninstall_execution_result(false, None, false, false, None, None);
+        assert_eq!(not_launched.outcome, UninstallOutcome::Failed);
+        assert!(!not_launched.can_scan_leftovers);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_run_command_with_job_tree_wait_real_exit_codes_and_timeout() {
+        let ok = run_command_with_job_tree_wait("cmd.exe /C exit 0", 10).unwrap();
+        assert_eq!(ok.outcome, UninstallOutcome::Succeeded);
+        assert!(ok.can_scan_leftovers);
+
+        let reboot_3010 = run_command_with_job_tree_wait("cmd.exe /C exit 3010", 10).unwrap();
+        assert_eq!(reboot_3010.outcome, UninstallOutcome::RebootRequired);
+        assert!(reboot_3010.can_scan_leftovers);
+
+        let reboot_1641 = run_command_with_job_tree_wait("cmd.exe /C exit 1641", 10).unwrap();
+        assert_eq!(reboot_1641.outcome, UninstallOutcome::RebootRequired);
+        assert!(reboot_1641.can_scan_leftovers);
+
+        let cancel_1602 = run_command_with_job_tree_wait("cmd.exe /C exit 1602", 10).unwrap();
+        assert_eq!(cancel_1602.outcome, UninstallOutcome::Cancelled);
+        assert!(!cancel_1602.can_scan_leftovers);
+
+        let cancel_1223 = run_command_with_job_tree_wait("cmd.exe /C exit 1223", 10).unwrap();
+        assert_eq!(cancel_1223.outcome, UninstallOutcome::Cancelled);
+        assert!(!cancel_1223.can_scan_leftovers);
+
+        let fail_1603 = run_command_with_job_tree_wait("cmd.exe /C exit 1603", 10).unwrap();
+        assert_eq!(fail_1603.outcome, UninstallOutcome::Failed);
+        assert!(!fail_1603.can_scan_leftovers);
+
+        // Short-lived child process that runs ~2s while timeout is 1s -> StillRunning, then exits cleanly.
+        let timed_out =
+            run_command_with_job_tree_wait("cmd.exe /C ping -n 3 127.0.0.1 >nul", 1).unwrap();
+        assert!(timed_out.timed_out);
+        assert_eq!(timed_out.outcome, UninstallOutcome::StillRunning);
+        assert!(!timed_out.can_scan_leftovers);
     }
 
     #[cfg(windows)]

@@ -127,10 +127,19 @@ export interface CleanupReport {
   incompleteRegistryBackups?: RegistryBackupItemStatus[];
 }
 
+export type UninstallOutcome =
+  | "succeeded"
+  | "rebootRequired"
+  | "cancelled"
+  | "failed"
+  | "stillRunning";
+
 export interface UninstallExecutionResult {
   launched: boolean;
   exitCode: number | null;
   timedOut: boolean;
+  outcome: UninstallOutcome;
+  canScanLeftovers: boolean;
   message: string;
 }
 

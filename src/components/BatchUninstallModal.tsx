@@ -1,14 +1,30 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, Clock, Loader2, Play, Trash2, X, Zap } from "lucide-react";
+import {
+  AlertCircle,
+  Ban,
+  CheckCircle2,
+  Clock,
+  Loader2,
+  Play,
+  RotateCcw,
+  Timer,
+  Trash2,
+  X,
+  Zap,
+} from "lucide-react";
 import { api } from "../api/client";
 import type { Dict } from "../i18n";
 import type { InstalledApp, LeftoverItem } from "../types";
-
-type QueueItemStatus = "pending" | "running" | "done" | "error";
+import {
+  isBatchStatusCompleted,
+  mapUninstallOutcomeToBatchStatus,
+  shouldScanLeftoversAfterUninstall,
+  type BatchQueueItemStatus,
+} from "../utils/uninstallOutcome";
 
 interface QueueState {
   app: InstalledApp;
-  status: QueueItemStatus;
+  status: BatchQueueItemStatus;
   detail?: string;
 }
 
@@ -30,6 +46,7 @@ export function BatchUninstallModal({
   const [quiet, setQuiet] = useState(initialQuiet);
   const [running, setRunning] = useState(false);
   const [finished, setFinished] = useState(false);
+  const [didModify, setDidModify] = useState(false);
   const [queue, setQueue] = useState<QueueState[]>(() =>
     apps.map((app) => ({ app, status: "pending" })),
   );
@@ -39,17 +56,18 @@ export function BatchUninstallModal({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !running) {
         e.preventDefault();
-        onClose(finished);
+        onClose(didModify);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [running, finished, onClose]);
+  }, [running, didModify, onClose]);
 
   const handleStart = async () => {
     setRunning(true);
     const collected: LeftoverItem[] = [];
     const seenPaths = new Set<string>();
+    let modifiedAny = false;
 
     for (let i = 0; i < queue.length; i++) {
       const target = queue[i].app;
@@ -59,17 +77,21 @@ export function BatchUninstallModal({
 
       try {
         const res = await api.runUninstall(target, quiet);
-        const found = await api.scanAppLeftovers(target);
-        for (const item of found) {
-          const key = `${item.kind}|${item.path.toLowerCase()}|${item.valueName ?? ""}`;
-          if (!seenPaths.has(key)) {
-            seenPaths.add(key);
-            collected.push(item);
+        const nextStatus = mapUninstallOutcomeToBatchStatus(res);
+        if (shouldScanLeftoversAfterUninstall(res)) {
+          modifiedAny = true;
+          const found = await api.scanAppLeftovers(target);
+          for (const item of found) {
+            const key = `${item.kind}|${item.path.toLowerCase()}|${item.valueName ?? ""}`;
+            if (!seenPaths.has(key)) {
+              seenPaths.add(key);
+              collected.push(item);
+            }
           }
         }
         setQueue((prev) =>
           prev.map((item, idx) =>
-            idx === i ? { ...item, status: "done", detail: res.message } : item,
+            idx === i ? { ...item, status: nextStatus, detail: res.message } : item,
           ),
         );
       } catch (err) {
@@ -81,10 +103,13 @@ export function BatchUninstallModal({
       }
     }
 
+    setDidModify(modifiedAny);
     setCombinedLeftovers(collected);
     setRunning(false);
     setFinished(true);
   };
+
+  const completedCount = queue.filter((q) => isBatchStatusCompleted(q.status)).length;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--backdrop-scrim)] p-4 backdrop-blur-[2px]">
@@ -99,7 +124,7 @@ export function BatchUninstallModal({
           <button
             type="button"
             disabled={running}
-            onClick={() => onClose(finished)}
+            onClick={() => onClose(didModify)}
             aria-label="Close"
             className="ui-btn-ghost h-7 w-7 rounded-full p-0"
           >
@@ -185,6 +210,39 @@ export function BatchUninstallModal({
                       <span className="text-[var(--success-text)]">{dict.batch.statusDone}</span>
                     </>
                   )}
+                  {entry.status === "rebootRequired" && (
+                    <>
+                      <RotateCcw
+                        className="h-3.5 w-3.5 text-[var(--warning-text)]"
+                        strokeWidth={1.5}
+                      />
+                      <span className="text-[var(--warning-text)]">
+                        {dict.batch.statusRebootRequired}
+                      </span>
+                    </>
+                  )}
+                  {entry.status === "cancelled" && (
+                    <>
+                      <Ban
+                        className="h-3.5 w-3.5 text-[var(--warning-text)]"
+                        strokeWidth={1.5}
+                      />
+                      <span className="text-[var(--warning-text)]">
+                        {dict.batch.statusCancelled}
+                      </span>
+                    </>
+                  )}
+                  {entry.status === "stillRunning" && (
+                    <>
+                      <Timer
+                        className="h-3.5 w-3.5 text-[var(--warning-text)]"
+                        strokeWidth={1.5}
+                      />
+                      <span className="text-[var(--warning-text)]">
+                        {dict.batch.statusStillRunning}
+                      </span>
+                    </>
+                  )}
                   {entry.status === "error" && (
                     <>
                       <AlertCircle
@@ -227,14 +285,17 @@ export function BatchUninstallModal({
             </>
           ) : (
             <>
-              <button type="button" onClick={() => onClose(true)} className="ui-btn-ghost h-8">
+              <button type="button" onClick={() => onClose(didModify)} className="ui-btn-ghost h-8">
                 {dict.wizard.close}
               </button>
               {combinedLeftovers.length > 0 && (
                 <button
                   type="button"
                   onClick={() =>
-                    onReviewCombinedLeftovers(`Batch (${apps.length} apps)`, combinedLeftovers)
+                    onReviewCombinedLeftovers(
+                      `Batch (${completedCount}/${apps.length} apps)`,
+                      combinedLeftovers,
+                    )
                   }
                   className="ui-btn-primary h-8"
                 >

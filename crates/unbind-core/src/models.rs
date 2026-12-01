@@ -254,13 +254,34 @@ pub struct CleanupReport {
     pub incomplete_registry_backups: Vec<RegistryBackupItemStatus>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UninstallOutcome {
+    Succeeded,
+    RebootRequired,
+    Cancelled,
+    Failed,
+    StillRunning,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UninstallExecutionResult {
     pub launched: bool,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub outcome: UninstallOutcome,
+    pub can_scan_leftovers: bool,
     pub message: String,
+}
+
+impl UninstallExecutionResult {
+    pub fn is_success(&self) -> bool {
+        matches!(
+            self.outcome,
+            UninstallOutcome::Succeeded | UninstallOutcome::RebootRequired
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

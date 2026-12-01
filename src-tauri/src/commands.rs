@@ -426,11 +426,12 @@ pub async fn run_uninstall(
         }
     };
 
+    let log_summary = format!("[{:?}] {}", res.outcome, res.message);
     let _ = storage.append_log(
         if quiet { "quiet_uninstall" } else { "uninstall" },
         &app.name,
-        &res.message,
-        res.launched && !res.timed_out,
+        &log_summary,
+        res.is_success(),
     );
     Ok(res)
 }

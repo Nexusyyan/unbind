@@ -1421,6 +1421,8 @@ export const api = {
         launched: true,
         exitCode: 0,
         timedOut: false,
+        outcome: "succeeded",
+        canScanLeftovers: true,
         message: `Preview uninstall simulated for ${app.name}`,
       };
     }

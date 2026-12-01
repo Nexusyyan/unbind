@@ -37,6 +37,11 @@ import type {
 import { formatBytes } from "../utils/format";
 import { formatLeftoverReason } from "../utils/leftoverReason";
 import { isMacPlatform, resolveCapabilities } from "../utils/platform";
+import {
+  formatUninstallOutcomeNotice,
+  shouldScanLeftoversAfterUninstall,
+  type UninstallOutcomeNotice,
+} from "../utils/uninstallOutcome";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 type WizardStage = "prepare" | "uninstalling" | "scanning" | "review" | "cleaning" | "done";
@@ -83,6 +88,7 @@ export function UninstallWizardModal({
   });
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [outcomeNotice, setOutcomeNotice] = useState<UninstallOutcomeNotice | null>(null);
   const [vendorMsg, setVendorMsg] = useState<string>("");
   const [runningProcs, setRunningProcs] = useState<RunningProcessInfo[]>([]);
   const [closingRunning, setClosingRunning] = useState(false);
@@ -172,9 +178,15 @@ export function UninstallWizardModal({
   const handleStartUninstall = async () => {
     setStage("uninstalling");
     setErrorMsg(null);
+    setOutcomeNotice(null);
     try {
       const res = await api.runUninstall(app, quiet);
       setVendorMsg(res.message);
+      setOutcomeNotice(formatUninstallOutcomeNotice(res, dict));
+      if (!shouldScanLeftoversAfterUninstall(res)) {
+        setStage("prepare");
+        return;
+      }
       setDidModify(true);
       onStatusRefresh();
       await runScan();
@@ -445,6 +457,22 @@ export function UninstallWizardModal({
             <div className="mb-4 flex items-start gap-2.5 rounded-[12px] border border-[var(--danger-border)] bg-[var(--danger-bg-hover)] p-3.5 text-[12.5px] text-[var(--danger-text)]">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} />
               <div className="break-words">{errorMsg}</div>
+            </div>
+          )}
+
+          {outcomeNotice && stage !== "uninstalling" && (
+            <div
+              className={`mb-4 flex items-start gap-2.5 rounded-[12px] border p-3.5 text-[12.5px] ${
+                outcomeNotice.tone === "danger"
+                  ? "border-[var(--danger-border)] bg-[var(--danger-bg-hover)] text-[var(--danger-text)]"
+                  : "border-[var(--warning-border)] bg-[var(--warning-bg)] text-[var(--warning-text)]"
+              }`}
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} />
+              <div className="min-w-0 break-words">
+                <div className="font-medium">{outcomeNotice.title}</div>
+                <div className="mt-0.5 opacity-90">{outcomeNotice.detail}</div>
+              </div>
             </div>
           )}
 
