@@ -844,6 +844,11 @@ export function UninstallWizardModal({
                                             ? dict.wizard.confHigh
                                             : dict.wizard.confMedium}
                                         </span>
+                                        {item.regAction === "restorePreviousValue" && (
+                                          <span className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)]">
+                                            {dict.wizard.actionRestoreValue}
+                                          </span>
+                                        )}
                                         <span className="truncate">
                                           {formatLeftoverReason(item, dict)}
                                         </span>

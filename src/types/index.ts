@@ -61,6 +61,14 @@ export type LeftoverKind =
 
 export type ConfidenceLevel = "high" | "medium" | "protected";
 
+export type RegistryCleanupAction = "delete" | "restorePreviousValue";
+
+export interface CapturedRegValueData {
+  valueType: number;
+  dataBase64: string;
+  displayPreview?: string;
+}
+
 export interface LeftoverItem {
   id: string;
   kind: LeftoverKind;
@@ -73,6 +81,9 @@ export interface LeftoverItem {
   reasonParam?: string | null;
   selectedByDefault: boolean;
   requiresElevation: boolean;
+  provenance?: TrackProvenance | null;
+  regAction?: RegistryCleanupAction | null;
+  previousRegValue?: CapturedRegValueData | null;
 }
 
 export interface CleanupOptions {
@@ -183,6 +194,13 @@ export interface StartupItem {
 }
 
 export type TrackMode = "hybridSnapshot" | "etwRealtime";
+export type TrackProvenance = "etwProcessTree" | "snapshotDiff" | "both";
+export type RegValueChangeKind = "created" | "modified" | "unknown";
+
+export interface TrackedPathEntry {
+  path: string;
+  provenance: TrackProvenance;
+}
 
 export interface EtwSessionStats {
   sessionId: string;
@@ -196,6 +214,9 @@ export interface EtwSessionStats {
 export interface TrackedRegValue {
   keyPath: string;
   valueName: string;
+  provenance?: TrackProvenance;
+  changeKind?: RegValueChangeKind;
+  previousValue?: CapturedRegValueData | null;
 }
 
 export interface InstallTrace {
@@ -210,6 +231,11 @@ export interface InstallTrace {
   addedRegistryValues: TrackedRegValue[];
   addedServices?: string[];
   addedScheduledTasks?: string[];
+  dirEntries?: TrackedPathEntry[];
+  fileEntries?: TrackedPathEntry[];
+  registryKeyEntries?: TrackedPathEntry[];
+  serviceEntries?: TrackedPathEntry[];
+  scheduledTaskEntries?: TrackedPathEntry[];
   watchedRoots?: string[];
   totalSizeBytes: number;
   trackMode?: TrackMode;
@@ -232,6 +258,7 @@ export interface ActiveTrackSession {
   trackedPidCount?: number;
   capturedFileCount?: number;
   capturedRegCount?: number;
+  pendingSave?: boolean;
 }
 
 export interface PortableApp {

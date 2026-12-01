@@ -1,8 +1,11 @@
 use crate::models::{
-    BackupEntry, CoreError, CoreResult, LeftoverItem, LeftoverKind, RegistryBackupExportResult,
+    BackupEntry, CapturedRegValueData, CoreError, CoreResult, LeftoverItem, LeftoverKind,
+    RegistryBackupExportResult,
 };
 #[cfg(windows)]
 use crate::models::{RegistryBackupIssue, RegistryBackupIssueKind, RegistryBackupItemStatus};
+#[cfg(windows)]
+use base64::Engine;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1347,6 +1350,131 @@ fn decode_utf16_reg(bytes: &[u8]) -> String {
     String::from_utf16_lossy(trimmed)
 }
 
+#[cfg(windows)]
+pub fn reg_type_to_u32(vtype: &RegType) -> u32 {
+    match vtype {
+        REG_NONE => 0,
+        REG_SZ => 1,
+        REG_EXPAND_SZ => 2,
+        REG_BINARY => 3,
+        REG_DWORD => 4,
+        REG_DWORD_BIG_ENDIAN => 5,
+        REG_LINK => 6,
+        REG_MULTI_SZ => 7,
+        REG_RESOURCE_LIST => 8,
+        REG_FULL_RESOURCE_DESCRIPTOR => 9,
+        REG_RESOURCE_REQUIREMENTS_LIST => 10,
+        REG_QWORD => 11,
+    }
+}
+
+#[cfg(windows)]
+pub fn u32_to_reg_type(code: u32) -> CoreResult<RegType> {
+    match code {
+        0 => Ok(REG_NONE),
+        1 => Ok(REG_SZ),
+        2 => Ok(REG_EXPAND_SZ),
+        3 => Ok(REG_BINARY),
+        4 => Ok(REG_DWORD),
+        5 => Ok(REG_DWORD_BIG_ENDIAN),
+        6 => Ok(REG_LINK),
+        7 => Ok(REG_MULTI_SZ),
+        8 => Ok(REG_RESOURCE_LIST),
+        9 => Ok(REG_FULL_RESOURCE_DESCRIPTOR),
+        10 => Ok(REG_RESOURCE_REQUIREMENTS_LIST),
+        11 => Ok(REG_QWORD),
+        other => Err(CoreError::InvalidInput(format!(
+            "Unsupported registry value type code: {}",
+            other
+        ))),
+    }
+}
+
+/// Convert a live Windows `RegValue` into a serializable, losslessly recoverable payload.
+#[cfg(windows)]
+pub fn capture_reg_value_data(val: &RegValue) -> CapturedRegValueData {
+    let display_preview = match val.vtype {
+        REG_SZ | REG_EXPAND_SZ => {
+            let s = decode_utf16_reg(&val.bytes);
+            if s.chars().count() > 64 {
+                format!("{}...", s.chars().take(61).collect::<String>())
+            } else {
+                s
+            }
+        }
+        REG_DWORD if val.bytes.len() >= 4 => {
+            let num = u32::from_le_bytes([val.bytes[0], val.bytes[1], val.bytes[2], val.bytes[3]]);
+            format!("0x{:08x} ({})", num, num)
+        }
+        REG_QWORD if val.bytes.len() >= 8 => {
+            let num = u64::from_le_bytes([
+                val.bytes[0],
+                val.bytes[1],
+                val.bytes[2],
+                val.bytes[3],
+                val.bytes[4],
+                val.bytes[5],
+                val.bytes[6],
+                val.bytes[7],
+            ]);
+            format!("0x{:016x} ({})", num, num)
+        }
+        _ => format!("{} bytes", val.bytes.len()),
+    };
+
+    CapturedRegValueData {
+        value_type: reg_type_to_u32(&val.vtype),
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&val.bytes),
+        display_preview,
+    }
+}
+
+/// Restore a previously preserved registry value without deleting the key or value.
+#[cfg(windows)]
+pub fn restore_registry_value(
+    full_path: &str,
+    value_name: &str,
+    data: &CapturedRegValueData,
+) -> CoreResult<()> {
+    let (hive, subkey) = split_registry_path(full_path)
+        .ok_or_else(|| CoreError::InvalidInput(format!("Invalid registry path: {}", full_path)))?;
+    if subkey.is_empty() {
+        return Err(CoreError::SafetyBlocked(
+            "Refusing to restore value at registry hive root".to_string(),
+        ));
+    }
+
+    let vtype = u32_to_reg_type(data.value_type)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&data.data_base64)
+        .map_err(|e| CoreError::InvalidInput(format!("Invalid base64 registry payload: {}", e)))?;
+
+    let root = open_predef_hive(&hive)?;
+    let key = root
+        .open_subkey_with_flags(&subkey, KEY_SET_VALUE | KEY_WOW64_64KEY)
+        .or_else(|_| root.open_subkey_with_flags(&subkey, KEY_SET_VALUE | KEY_WOW64_32KEY))
+        .map_err(|e| map_reg_err(e, full_path))?;
+
+    let raw = RegValue {
+        bytes: bytes.into(),
+        vtype,
+    };
+    key.set_raw_value(value_name, &raw)
+        .map_err(|e| map_reg_err(e, full_path))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn restore_registry_value(
+    _full_path: &str,
+    _value_name: &str,
+    _data: &CapturedRegValueData,
+) -> CoreResult<()> {
+    Err(CoreError::InvalidInput(
+        "Registry value restore is only supported on Windows".to_string(),
+    ))
+}
+
 /// Delete a registry key (recursively) or value after enforcing safety guardrails.
 #[cfg(windows)]
 pub fn delete_registry_item(full_path: &str, value_name: Option<&str>) -> CoreResult<()> {
@@ -2173,6 +2301,9 @@ mod tests {
             reason_param: None,
             selected_by_default: true,
             requires_elevation: false,
+            provenance: None,
+            reg_action: None,
+            previous_reg_value: None,
         };
 
         let backup = export_plist_backup(&[item], "Sandbox Demo", &backup_dir)
@@ -2284,6 +2415,9 @@ mod tests {
             reason_param: None,
             selected_by_default: true,
             requires_elevation: false,
+            provenance: None,
+            reg_action: None,
+            previous_reg_value: None,
         };
 
         let export_res = export_registry_backup(&[item], "Sandbox Test", dir.path()).unwrap();
@@ -2421,6 +2555,9 @@ mod tests {
             reason_param: None,
             selected_by_default: true,
             requires_elevation: false,
+            provenance: None,
+            reg_action: None,
+            previous_reg_value: None,
         };
 
         let result = export_registry_backup(&[item], "DeepTreeApp", dir.path()).unwrap();
@@ -2524,6 +2661,9 @@ mod tests {
                 reason_param: None,
                 selected_by_default: true,
                 requires_elevation: false,
+                provenance: None,
+                reg_action: None,
+                previous_reg_value: None,
             },
             LeftoverItem {
                 id: "k2".into(),
@@ -2537,6 +2677,9 @@ mod tests {
                 reason_param: None,
                 selected_by_default: true,
                 requires_elevation: false,
+                provenance: None,
+                reg_action: None,
+                previous_reg_value: None,
             },
         ];
 

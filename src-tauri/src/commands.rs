@@ -776,7 +776,9 @@ pub async fn finish_install_track(
     session_id: String,
 ) -> Result<InstallTrace, String> {
     let storage = state.current_storage();
-    let etw_capture = if state.tracker.session_uses_etw(&session_id) {
+    let etw_capture = if state.tracker.session_uses_etw(&session_id)
+        && !state.tracker.has_pending_trace(&session_id)
+    {
         match state.elevation.execute(WorkerRequest::StopEtwTrack {
             session_id: session_id.clone(),
         }) {

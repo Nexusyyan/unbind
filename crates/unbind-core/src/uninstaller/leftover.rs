@@ -269,6 +269,9 @@ pub(crate) fn make_item(
         reason_param,
         selected_by_default,
         requires_elevation,
+        provenance: None,
+        reg_action: None,
+        previous_reg_value: None,
     }
 }
 
@@ -1064,119 +1067,7 @@ fn scan_scheduled_task_leftovers(anchors: &SearchAnchors) -> Vec<LeftoverItem> {
 
 #[cfg(windows)]
 fn append_trace_leftovers(trace: &InstallTrace, out: &mut Vec<LeftoverItem>) {
-    for dir_str in &trace.added_dirs {
-        let p = Path::new(dir_str);
-        if p.exists() && !is_protected_path(p) {
-            out.push(make_item(
-                LeftoverKind::Directory,
-                dir_str.clone(),
-                None,
-                compute_dir_size_bounded(p, 2000),
-                ConfidenceLevel::High,
-                "Captured by Install Tracker".to_string(),
-                "tracked_install",
-                None,
-                true,
-                path_likely_needs_elevation(p),
-            ));
-        }
-    }
-    for file_str in &trace.added_files {
-        let p = Path::new(file_str);
-        if p.exists() && p.is_file() && !is_protected_path(p) {
-            let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-            out.push(make_item(
-                LeftoverKind::File,
-                file_str.clone(),
-                None,
-                sz,
-                ConfidenceLevel::High,
-                "Captured by Install Tracker".to_string(),
-                "tracked_install",
-                None,
-                true,
-                path_likely_needs_elevation(p),
-            ));
-        }
-    }
-    for reg_key in &trace.added_registry_keys {
-        if let Some((hive, sub)) = split_registry_path(reg_key) {
-            if !is_protected_registry_key(&hive, &sub) {
-                if let Ok(root) = open_predef_hive(&hive) {
-                    if root.open_subkey_with_flags(&sub, KEY_READ).is_ok() {
-                        out.push(make_item(
-                            LeftoverKind::RegistryKey,
-                            reg_key.clone(),
-                            None,
-                            0,
-                            ConfidenceLevel::High,
-                            "Captured by Install Tracker".to_string(),
-                            "tracked_install",
-                            None,
-                            true,
-                            hive.eq_ignore_ascii_case("HKLM"),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    for reg_val in &trace.added_registry_values {
-        if let Some((hive, sub)) = split_registry_path(&reg_val.key_path) {
-            if let Ok(root) = open_predef_hive(&hive) {
-                if let Ok(k) = root.open_subkey_with_flags(&sub, KEY_READ) {
-                    if k.get_raw_value(&reg_val.value_name).is_ok() {
-                        out.push(make_item(
-                            LeftoverKind::RegistryValue,
-                            reg_val.key_path.clone(),
-                            Some(reg_val.value_name.clone()),
-                            0,
-                            ConfidenceLevel::High,
-                            "Captured by Install Tracker".to_string(),
-                            "tracked_install",
-                            None,
-                            true,
-                            hive.eq_ignore_ascii_case("HKLM"),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    for svc_path in &trace.added_services {
-        if let Some((hive, sub)) = split_registry_path(svc_path) {
-            if let Ok(root) = open_predef_hive(&hive) {
-                if root.open_subkey_with_flags(&sub, KEY_READ).is_ok() {
-                    out.push(make_item(
-                        LeftoverKind::Service,
-                        svc_path.clone(),
-                        None,
-                        0,
-                        ConfidenceLevel::High,
-                        "Service captured by Install Tracker".to_string(),
-                        "tracked_service",
-                        None,
-                        true,
-                        true,
-                    ));
-                }
-            }
-        }
-    }
-    for task_path in &trace.added_scheduled_tasks {
-        out.push(make_item(
-            LeftoverKind::ScheduledTask,
-            task_path.clone(),
-            None,
-            0,
-            ConfidenceLevel::High,
-            "Scheduled task captured by Install Tracker".to_string(),
-            "tracked_task",
-            None,
-            true,
-            true,
-        ));
-    }
+    out.extend(crate::tracker::trace_to_leftover_items(trace));
 }
 
 pub fn compute_dir_size_bounded(dir: &Path, max_files: usize) -> u64 {

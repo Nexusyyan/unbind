@@ -142,6 +142,9 @@ mod windows_e2e {
                 reason_param: None,
                 selected_by_default: false,
                 requires_elevation: true,
+                provenance: None,
+                reg_action: None,
+                previous_reg_value: None,
             },
             LeftoverItem {
                 id: "d2".into(),
@@ -155,6 +158,9 @@ mod windows_e2e {
                 reason_param: None,
                 selected_by_default: false,
                 requires_elevation: true,
+                provenance: None,
+                reg_action: None,
+                previous_reg_value: None,
             },
         ];
 
@@ -438,6 +444,9 @@ mod macos_e2e {
                 reason_param: None,
                 selected_by_default: false,
                 requires_elevation: true,
+                provenance: None,
+                reg_action: None,
+                previous_reg_value: None,
             });
         }
 

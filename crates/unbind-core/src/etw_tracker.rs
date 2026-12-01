@@ -1,4 +1,7 @@
-use crate::models::{CoreError, CoreResult, EtwCaptureResult, EtwSessionStats, TrackedRegValue};
+use crate::models::{
+    CoreError, CoreResult, EtwCaptureResult, EtwSessionStats, RegValueChangeKind, TrackProvenance,
+    TrackedRegValue,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -55,10 +58,12 @@ struct EtwSessionState {
     reg_key_objects: HashMap<u64, String>,
     /// Captured DOS filesystem paths (both files and directories; filtered by existence on finish).
     captured_paths: HashSet<String>,
-    /// Captured registry keys created by tracked PIDs.
+    /// Captured registry keys confirmed newly created by tracked PIDs.
     captured_reg_keys: HashSet<String>,
-    /// Captured registry values written by tracked PIDs.
-    captured_reg_values: HashSet<TrackedRegValue>,
+    /// Lowercase set of confirmed newly created registry keys for fast ancestor matching.
+    captured_reg_keys_lower: HashSet<String>,
+    /// Captured registry values written by tracked PIDs, keyed by lowercase (key_path, value_name).
+    captured_reg_values: HashMap<(String, String), TrackedRegValue>,
     total_events: u64,
 }
 
@@ -78,9 +83,20 @@ impl EtwSessionState {
             reg_key_objects: HashMap::with_capacity(1024),
             captured_paths: HashSet::new(),
             captured_reg_keys: HashSet::new(),
-            captured_reg_values: HashSet::new(),
+            captured_reg_keys_lower: HashSet::new(),
+            captured_reg_values: HashMap::new(),
             total_events: 0,
         }
+    }
+
+    fn is_created_new_key(&self, key_path: &str) -> bool {
+        let lower = key_path.to_lowercase();
+        if self.captured_reg_keys_lower.contains(&lower) {
+            return true;
+        }
+        self.captured_reg_keys_lower
+            .iter()
+            .any(|k| lower.starts_with(&format!("{}\\", k)))
     }
 
     fn is_tracked_pid(&self, pid: u32) -> bool {
@@ -148,6 +164,7 @@ impl EtwSessionState {
         if self.is_tracked_pid(pid) {
             self.total_events += 1;
             if created_new && self.captured_reg_keys.len() < MAX_CAPTURED_REG_ITEMS {
+                self.captured_reg_keys_lower.insert(key_path.to_lowercase());
                 self.captured_reg_keys.insert(key_path);
             }
         }
@@ -169,11 +186,27 @@ impl EtwSessionState {
         }
         if self.is_tracked_pid(pid) {
             self.total_events += 1;
-            if self.captured_reg_values.len() < MAX_CAPTURED_REG_ITEMS {
-                self.captured_reg_values.insert(TrackedRegValue {
-                    key_path,
-                    value_name,
-                });
+            let map_key = (key_path.to_lowercase(), value_name.to_lowercase());
+            let change_kind = if self.is_created_new_key(&key_path) {
+                RegValueChangeKind::Created
+            } else {
+                RegValueChangeKind::Unknown
+            };
+            if let Some(existing) = self.captured_reg_values.get_mut(&map_key) {
+                if change_kind == RegValueChangeKind::Created {
+                    existing.change_kind = RegValueChangeKind::Created;
+                }
+            } else if self.captured_reg_values.len() < MAX_CAPTURED_REG_ITEMS {
+                self.captured_reg_values.insert(
+                    map_key,
+                    TrackedRegValue {
+                        key_path,
+                        value_name,
+                        provenance: TrackProvenance::EtwProcessTree,
+                        change_kind,
+                        previous_value: None,
+                    },
+                );
             }
         }
     }
@@ -262,8 +295,14 @@ impl EtwSessionState {
         let mut added_registry_keys: Vec<String> = self.captured_reg_keys.iter().cloned().collect();
         added_registry_keys.sort();
 
-        let added_registry_values: Vec<TrackedRegValue> =
-            self.captured_reg_values.iter().cloned().collect();
+        let mut added_registry_values: Vec<TrackedRegValue> =
+            self.captured_reg_values.values().cloned().collect();
+        added_registry_values.sort_by(|a, b| {
+            a.key_path
+                .to_lowercase()
+                .cmp(&b.key_path.to_lowercase())
+                .then_with(|| a.value_name.to_lowercase().cmp(&b.value_name.to_lowercase()))
+        });
 
         let mut tracked_pids: Vec<u32> = self.tracked_pids.iter().copied().collect();
         tracked_pids.sort_unstable();
@@ -786,8 +825,8 @@ unsafe extern "system" fn etw_event_record_callback(
                             st.reg_key_objects.insert(key_obj, norm_key.clone());
                         }
                         if event_id == 1 {
-                            // REG_CREATED_NEW_KEY == 1 (also accept 0 when disposition is absent)
-                            let created_new = disposition == 1 || disposition == 0;
+                            // Only REG_CREATED_NEW_KEY (1) confirms the key was newly created.
+                            let created_new = disposition == 1;
                             st.record_reg_create_key(header_pid, norm_key, created_new);
                         }
                     }
@@ -1144,6 +1183,52 @@ mod tests {
         assert!(!st.captured_paths.contains("C:\\Users\\Me\\Chrome\\Cache\\noise.dat"));
         assert!(st.captured_reg_keys.contains("HKCU\\Software\\DemoApp"));
         assert!(!st.captured_reg_keys.contains("HKCU\\Software\\NoiseApp"));
+    }
+
+    #[test]
+    fn test_etw_reg_set_value_marks_new_key_created_and_existing_key_unknown() {
+        let mut st = EtwSessionState::new("sess-reg".to_string(), false);
+        st.bind_root_pid(2000, &[]);
+
+        // Key confirmed newly created (REG_CREATED_NEW_KEY)
+        st.record_reg_create_key(2000, "HKCU\\Software\\FreshApp".to_string(), true);
+        st.record_reg_set_value(
+            2000,
+            "HKCU\\Software\\FreshApp".to_string(),
+            "InstallDir".to_string(),
+        );
+
+        // Pre-existing key opened (created_new = false) and a value updated/set
+        st.record_reg_create_key(2000, "HKCU\\Software\\SharedPrefs".to_string(), false);
+        st.record_reg_set_value(
+            2000,
+            "HKCU\\Software\\SharedPrefs".to_string(),
+            "Theme".to_string(),
+        );
+
+        let cap = st.to_capture_result();
+        assert!(cap
+            .added_registry_keys
+            .contains(&"HKCU\\Software\\FreshApp".to_string()));
+        assert!(!cap
+            .added_registry_keys
+            .contains(&"HKCU\\Software\\SharedPrefs".to_string()));
+
+        let fresh_val = cap
+            .added_registry_values
+            .iter()
+            .find(|v| v.value_name == "InstallDir")
+            .expect("FreshApp InstallDir captured");
+        assert_eq!(fresh_val.change_kind, RegValueChangeKind::Created);
+        assert_eq!(fresh_val.provenance, TrackProvenance::EtwProcessTree);
+
+        let shared_val = cap
+            .added_registry_values
+            .iter()
+            .find(|v| v.value_name == "Theme")
+            .expect("SharedPrefs Theme captured");
+        assert_eq!(shared_val.change_kind, RegValueChangeKind::Unknown);
+        assert_eq!(shared_val.provenance, TrackProvenance::EtwProcessTree);
     }
 
     #[test]

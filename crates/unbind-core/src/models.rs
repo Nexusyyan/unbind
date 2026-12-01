@@ -146,6 +146,26 @@ pub enum ConfidenceLevel {
     Protected,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RegistryCleanupAction {
+    #[default]
+    Delete,
+    RestorePreviousValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturedRegValueData {
+    /// Win32 REG_* numeric value type (e.g. 1=REG_SZ, 4=REG_DWORD, 11=REG_QWORD).
+    pub value_type: u32,
+    /// Lossless base64-encoded raw registry value bytes.
+    pub data_base64: String,
+    /// Short human-readable preview of the previous value for review UI.
+    #[serde(default)]
+    pub display_preview: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeftoverItem {
@@ -164,6 +184,12 @@ pub struct LeftoverItem {
     pub reason_param: Option<String>,
     pub selected_by_default: bool,
     pub requires_elevation: bool,
+    #[serde(default)]
+    pub provenance: Option<TrackProvenance>,
+    #[serde(default)]
+    pub reg_action: Option<RegistryCleanupAction>,
+    #[serde(default)]
+    pub previous_reg_value: Option<CapturedRegValueData>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,6 +388,53 @@ pub struct EtwCaptureResult {
     pub total_events: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackProvenance {
+    /// Confirmed written/created by the monitored installer PID tree (ETW).
+    EtwProcessTree,
+    /// Detected only via before/after snapshot diff (unconfirmed process attribution).
+    #[default]
+    SnapshotDiff,
+    /// Confirmed by both ETW installer process tree and before/after snapshot diff.
+    Both,
+}
+
+impl TrackProvenance {
+    pub fn is_confirmed_installer_attributed(self) -> bool {
+        matches!(self, Self::EtwProcessTree | Self::Both)
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Both, _) | (_, Self::Both) => Self::Both,
+            (Self::EtwProcessTree, Self::SnapshotDiff)
+            | (Self::SnapshotDiff, Self::EtwProcessTree) => Self::Both,
+            (a, _) => a,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedPathEntry {
+    pub path: String,
+    #[serde(default)]
+    pub provenance: TrackProvenance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RegValueChangeKind {
+    /// Confirmed newly created during installation.
+    Created,
+    /// Pre-existing registry value updated during installation (previous value preserved).
+    Modified,
+    /// Written during installation inside a pre-existing key without a pre-install value baseline.
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallTrace {
@@ -379,6 +452,16 @@ pub struct InstallTrace {
     #[serde(default)]
     pub added_scheduled_tasks: Vec<String>,
     #[serde(default)]
+    pub dir_entries: Vec<TrackedPathEntry>,
+    #[serde(default)]
+    pub file_entries: Vec<TrackedPathEntry>,
+    #[serde(default)]
+    pub registry_key_entries: Vec<TrackedPathEntry>,
+    #[serde(default)]
+    pub service_entries: Vec<TrackedPathEntry>,
+    #[serde(default)]
+    pub scheduled_task_entries: Vec<TrackedPathEntry>,
+    #[serde(default)]
     pub watched_roots: Vec<String>,
     pub total_size_bytes: u64,
     #[serde(default)]
@@ -387,11 +470,17 @@ pub struct InstallTrace {
     pub etw_event_count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackedRegValue {
     pub key_path: String,
     pub value_name: String,
+    #[serde(default)]
+    pub provenance: TrackProvenance,
+    #[serde(default)]
+    pub change_kind: RegValueChangeKind,
+    #[serde(default)]
+    pub previous_value: Option<CapturedRegValueData>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -420,6 +509,8 @@ pub struct ActiveTrackSession {
     pub captured_file_count: usize,
     #[serde(default)]
     pub captured_reg_count: usize,
+    #[serde(default)]
+    pub pending_save: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

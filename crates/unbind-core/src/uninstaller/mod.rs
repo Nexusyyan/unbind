@@ -7,7 +7,7 @@ use crate::discovery::appx::remove_appx_package;
 use crate::models::{
     CleanupItemResult, CleanupOptions, CleanupReport, CoreError, CoreResult, InstalledApp,
     LeftoverItem, LeftoverKind, RegistryBackupExportResult, RegistryBackupItemStatus,
-    UninstallExecutionResult, UninstallOutcome,
+    RegistryCleanupAction, UninstallExecutionResult, UninstallOutcome,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::models::AppKind;
@@ -15,7 +15,9 @@ use crate::models::AppKind;
 use crate::safety::export_registry_backup;
 #[cfg(windows)]
 use crate::safety::{export_registry_backup_with_reader, RegistryExportReader, WinRegExportReader};
-use crate::safety::{create_system_restore_point, delete_fs_item, delete_registry_item};
+use crate::safety::{
+    create_system_restore_point, delete_fs_item, delete_registry_item, restore_registry_value,
+};
 use crate::unlocker::{find_locking_processes, terminate_processes};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -649,7 +651,19 @@ where
             LeftoverKind::Service => delete_windows_service(&item.path).map(|()| false),
             LeftoverKind::RegistryKey => delete_registry_item(&item.path, None).map(|()| false),
             LeftoverKind::RegistryValue => {
-                delete_registry_item(&item.path, item.value_name.as_deref()).map(|()| false)
+                if item.reg_action == Some(RegistryCleanupAction::RestorePreviousValue) {
+                    match (item.value_name.as_deref(), item.previous_reg_value.as_ref()) {
+                        (Some(val_name), Some(prev)) => {
+                            restore_registry_value(&item.path, val_name, prev).map(|()| false)
+                        }
+                        _ => Err(CoreError::SafetyBlocked(format!(
+                            "Cannot restore modified registry value {} without preserved previous data",
+                            item.path
+                        ))),
+                    }
+                } else {
+                    delete_registry_item(&item.path, item.value_name.as_deref()).map(|()| false)
+                }
             }
             LeftoverKind::LaunchAgent => delete_launchd_item(
                 Path::new(&item.path),
@@ -1085,6 +1099,9 @@ mod tests {
                 reason_param: None,
                 selected_by_default: true,
                 requires_elevation: false,
+                provenance: None,
+                reg_action: None,
+                previous_reg_value: None,
             },
             LeftoverItem {
                 id: "shallow".into(),
@@ -1098,6 +1115,9 @@ mod tests {
                 reason_param: None,
                 selected_by_default: true,
                 requires_elevation: false,
+                provenance: None,
+                reg_action: None,
+                previous_reg_value: None,
             },
         ];
 
@@ -1212,6 +1232,9 @@ mod tests {
             reason_param: None,
             selected_by_default: true,
             requires_elevation: false,
+            provenance: None,
+            reg_action: None,
+            previous_reg_value: None,
         };
 
         let opts = CleanupOptions {
@@ -1265,6 +1288,9 @@ mod tests {
             reason_param: None,
             selected_by_default: true,
             requires_elevation: false,
+            provenance: None,
+            reg_action: None,
+            previous_reg_value: None,
         };
 
         let recycle_opts = CleanupOptions {

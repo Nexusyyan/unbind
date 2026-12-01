@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -193,6 +194,7 @@ export function InstallTrackerView({
       onRefresh();
     } catch (err) {
       onNotify("error", dict.tracker.title, String(err));
+      onRefresh();
     } finally {
       setFinishingId(null);
     }
@@ -332,7 +334,12 @@ export function InstallTrackerView({
                 </span>
               </div>
 
-              {sess.installerExited ? (
+              {sess.pendingSave ? (
+                <div className="flex items-start gap-2 rounded-[10px] border border-[var(--warning-border)] bg-[var(--warning-bg)] px-3 py-2 text-[12px] text-[var(--warning-text)]">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} />
+                  <span>{dict.tracker.pendingSaveBanner}</span>
+                </div>
+              ) : sess.installerExited ? (
                 <div className="flex items-center gap-2 rounded-[10px] border border-[var(--success-border)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] font-medium text-[var(--success-text)]">
                   <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={1.5} />
                   <span>{dict.tracker.installerExitedBanner}</span>
@@ -355,7 +362,7 @@ export function InstallTrackerView({
                   ) : (
                     <Square className="h-3.5 w-3.5" strokeWidth={1.5} />
                   )}
-                  {dict.tracker.finishTracking}
+                  {sess.pendingSave ? dict.tracker.retrySave : dict.tracker.finishTracking}
                 </button>
                 <button
                   type="button"
@@ -679,7 +686,12 @@ export function InstallTrackerView({
                             key={`${rv.keyPath}-${rv.valueName}-${idx}`}
                             className="truncate pl-5 text-[var(--text-secondary)]"
                           >
-                            [REG] {rv.keyPath} -&gt; {rv.valueName}
+                            {rv.changeKind === "modified"
+                              ? "[REG MOD]"
+                              : rv.changeKind === "unknown"
+                                ? "[REG ?]"
+                                : "[REG]"}{" "}
+                            {rv.keyPath} -&gt; {rv.valueName}
                           </div>
                         ))}
                         {(trace.addedServices ?? []).map((svc) => (
