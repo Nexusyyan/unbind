@@ -83,12 +83,37 @@ export interface CleanupOptions {
   terminateLockingProcesses: boolean;
 }
 
+export type RegistryBackupIssueKind =
+  | "invalidPath"
+  | "keyOpenFailed"
+  | "depthLimitExceeded"
+  | "subkeyEnumFailed"
+  | "valueEnumFailed"
+  | "valueReadFailed";
+
+export interface RegistryBackupIssue {
+  keyPath: string;
+  kind: RegistryBackupIssueKind;
+  detail: string;
+}
+
+export interface RegistryBackupItemStatus {
+  itemId: string;
+  path: string;
+  valueName: string | null;
+  complete: boolean;
+  notFound: boolean;
+  issues: RegistryBackupIssue[];
+}
+
 export interface CleanupItemResult {
   itemId: string;
   path: string;
   success: boolean;
   scheduledForReboot: boolean;
   error: string | null;
+  recycleBinFailed?: boolean;
+  backupIncomplete?: boolean;
 }
 
 export interface CleanupReport {
@@ -99,6 +124,7 @@ export interface CleanupReport {
   regBackupPath: string | null;
   restorePointCreated: boolean;
   details: CleanupItemResult[];
+  incompleteRegistryBackups?: RegistryBackupItemStatus[];
 }
 
 export interface UninstallExecutionResult {

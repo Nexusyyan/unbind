@@ -1,4 +1,8 @@
-use crate::models::{BackupEntry, CoreError, CoreResult, LeftoverItem, LeftoverKind};
+use crate::models::{
+    BackupEntry, CoreError, CoreResult, LeftoverItem, LeftoverKind, RegistryBackupExportResult,
+};
+#[cfg(windows)]
+use crate::models::{RegistryBackupIssue, RegistryBackupIssueKind, RegistryBackupItemStatus};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -8,6 +12,8 @@ use std::path::{Path, PathBuf};
 use winreg::enums::*;
 #[cfg(windows)]
 use winreg::{RegKey, RegValue};
+
+pub const MAX_REGISTRY_EXPORT_DEPTH: usize = 24;
 
 /// Normalize a Windows filesystem path to lowercase trimmed backslashes without trailing slash
 /// (except drive root like `c:\`).
@@ -908,14 +914,96 @@ pub fn export_plist_files_backup(
     Ok(None)
 }
 
+#[cfg(windows)]
+pub trait RegistryExportKey {
+    fn enum_values(&self) -> Vec<std::io::Result<(String, RegValue<'_>)>>;
+    fn enum_subkey_names(&self) -> Vec<std::io::Result<String>>;
+    fn open_subkey(&self, name: &str) -> std::io::Result<Box<dyn RegistryExportKey>>;
+    fn get_raw_value(&self, name: &str) -> std::io::Result<RegValue<'_>>;
+}
+
+#[cfg(windows)]
+pub trait RegistryExportReader {
+    fn open_root_key(&self, hive: &str, subkey: &str) -> std::io::Result<Box<dyn RegistryExportKey>>;
+}
+
+#[cfg(windows)]
+struct WinRegExportKey {
+    key: RegKey,
+    view_flag: u32,
+}
+
+#[cfg(windows)]
+impl RegistryExportKey for WinRegExportKey {
+    fn enum_values(&self) -> Vec<std::io::Result<(String, RegValue<'_>)>> {
+        self.key.enum_values().collect()
+    }
+
+    fn enum_subkey_names(&self) -> Vec<std::io::Result<String>> {
+        self.key.enum_keys().collect()
+    }
+
+    fn open_subkey(&self, name: &str) -> std::io::Result<Box<dyn RegistryExportKey>> {
+        let child = self
+            .key
+            .open_subkey_with_flags(name, KEY_READ | self.view_flag)?;
+        Ok(Box::new(WinRegExportKey {
+            key: child,
+            view_flag: self.view_flag,
+        }))
+    }
+
+    fn get_raw_value(&self, name: &str) -> std::io::Result<RegValue<'_>> {
+        self.key.get_raw_value(name)
+    }
+}
+
+#[cfg(windows)]
+pub struct WinRegExportReader;
+
+#[cfg(windows)]
+impl RegistryExportReader for WinRegExportReader {
+    fn open_root_key(&self, hive: &str, subkey: &str) -> std::io::Result<Box<dyn RegistryExportKey>> {
+        let root = open_predef_hive(hive).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())
+        })?;
+        match root.open_subkey_with_flags(subkey, KEY_READ | KEY_WOW64_64KEY) {
+            Ok(key) => Ok(Box::new(WinRegExportKey {
+                key,
+                view_flag: KEY_WOW64_64KEY,
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let key = root.open_subkey_with_flags(subkey, KEY_READ | KEY_WOW64_32KEY)?;
+                Ok(Box::new(WinRegExportKey {
+                    key,
+                    view_flag: KEY_WOW64_32KEY,
+                }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Export all targeted registry keys and values to a standard Windows Registry Editor v5.00
 /// UTF-16LE (with BOM) `.reg` file before deletion so the user can restore with a double-click.
+/// Returns structured per-item completeness metadata so incomplete exports block deletion.
 #[cfg(windows)]
 pub fn export_registry_backup(
     items: &[LeftoverItem],
     app_name: &str,
     backup_dir: &Path,
-) -> CoreResult<Option<PathBuf>> {
+) -> CoreResult<RegistryBackupExportResult> {
+    export_registry_backup_with_reader(items, app_name, backup_dir, &WinRegExportReader)
+}
+
+/// Export registry backup using an injectable reader (used by production and fault-injection tests).
+#[cfg(windows)]
+pub fn export_registry_backup_with_reader(
+    items: &[LeftoverItem],
+    app_name: &str,
+    backup_dir: &Path,
+    reader: &dyn RegistryExportReader,
+) -> CoreResult<RegistryBackupExportResult> {
     let reg_items: Vec<&LeftoverItem> = items
         .iter()
         .filter(|i| {
@@ -927,59 +1015,137 @@ pub fn export_registry_backup(
         .collect();
 
     if reg_items.is_empty() {
-        return Ok(None);
+        return Ok(RegistryBackupExportResult {
+            backup_path: None,
+            complete: true,
+            items: Vec::new(),
+        });
     }
-
-    fs::create_dir_all(backup_dir)?;
 
     let mut reg_text = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
     let mut exported_any = false;
-    let mut visited_keys: HashSet<String> = HashSet::new();
+    let mut emitted_keys: HashSet<String> = HashSet::new();
+    let mut item_statuses: Vec<RegistryBackupItemStatus> = Vec::with_capacity(reg_items.len());
 
     for item in reg_items {
         let Some((hive, subkey)) = split_registry_path(&item.path) else {
-            continue;
-        };
-        let Ok(root) = open_predef_hive(&hive) else {
-            continue;
-        };
-        let Ok(key) = root.open_subkey_with_flags(&subkey, KEY_READ) else {
+            item_statuses.push(RegistryBackupItemStatus {
+                item_id: item.id.clone(),
+                path: item.path.clone(),
+                value_name: item.value_name.clone(),
+                complete: false,
+                not_found: false,
+                issues: vec![RegistryBackupIssue {
+                    key_path: item.path.clone(),
+                    kind: RegistryBackupIssueKind::InvalidPath,
+                    detail: format!("Invalid registry path: {}", item.path),
+                }],
+            });
             continue;
         };
 
+        let hive_long = hive_to_long_name(&hive);
+        let full_long = format!("{}\\{}", hive_long, subkey);
+
+        let key = match reader.open_root_key(&hive, &subkey) {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                item_statuses.push(RegistryBackupItemStatus {
+                    item_id: item.id.clone(),
+                    path: item.path.clone(),
+                    value_name: item.value_name.clone(),
+                    complete: true,
+                    not_found: true,
+                    issues: Vec::new(),
+                });
+                continue;
+            }
+            Err(e) => {
+                item_statuses.push(RegistryBackupItemStatus {
+                    item_id: item.id.clone(),
+                    path: item.path.clone(),
+                    value_name: item.value_name.clone(),
+                    complete: false,
+                    not_found: false,
+                    issues: vec![RegistryBackupIssue {
+                        key_path: full_long,
+                        kind: RegistryBackupIssueKind::KeyOpenFailed,
+                        detail: format!("Failed to open registry key for backup: {}", e),
+                    }],
+                });
+                continue;
+            }
+        };
+
+        let mut item_issues = Vec::new();
+        let mut not_found = false;
+
         match item.kind {
             LeftoverKind::RegistryKey | LeftoverKind::Service => {
-                export_key_recursive(
-                    &key,
-                    hive_to_long_name(&hive),
+                export_key_recursive_checked(
+                    key.as_ref(),
+                    hive_long,
                     &subkey,
                     &mut reg_text,
-                    &mut visited_keys,
+                    &mut emitted_keys,
                     0,
+                    &mut item_issues,
                 );
                 exported_any = true;
             }
             LeftoverKind::RegistryValue => {
                 if let Some(val_name) = &item.value_name {
-                    if let Ok(raw_val) = key.get_raw_value(val_name) {
-                        reg_text.push_str(&format!(
-                            "[\\{}\\{}]\r\n",
-                            hive_to_long_name(&hive),
-                            subkey
-                        ).replace("[\\", "["));
-                        reg_text.push_str(&format_reg_value_line(val_name, &raw_val));
-                        reg_text.push_str("\r\n");
-                        exported_any = true;
+                    match key.get_raw_value(val_name) {
+                        Ok(raw_val) => {
+                            reg_text.push_str(&format!("[{}]\r\n", full_long));
+                            reg_text.push_str(&format_reg_value_line(val_name, &raw_val));
+                            reg_text.push_str("\r\n");
+                            exported_any = true;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            not_found = true;
+                        }
+                        Err(e) => {
+                            item_issues.push(RegistryBackupIssue {
+                                key_path: format!("{}\\{}", full_long, val_name),
+                                kind: RegistryBackupIssueKind::ValueReadFailed,
+                                detail: format!("Failed to read registry value '{}': {}", val_name, e),
+                            });
+                        }
                     }
+                } else {
+                    item_issues.push(RegistryBackupIssue {
+                        key_path: full_long,
+                        kind: RegistryBackupIssueKind::ValueReadFailed,
+                        detail: "Registry value item is missing value_name".to_string(),
+                    });
                 }
             }
             _ => {}
         }
+
+        let complete = item_issues.is_empty();
+        item_statuses.push(RegistryBackupItemStatus {
+            item_id: item.id.clone(),
+            path: item.path.clone(),
+            value_name: item.value_name.clone(),
+            complete,
+            not_found,
+            issues: item_issues,
+        });
     }
 
+    let overall_complete = item_statuses.iter().all(|s| s.complete);
+
     if !exported_any {
-        return Ok(None);
+        return Ok(RegistryBackupExportResult {
+            backup_path: None,
+            complete: overall_complete,
+            items: item_statuses,
+        });
     }
+
+    fs::create_dir_all(backup_dir)?;
 
     let stamp = Local::now().format("%Y%m%d_%H%M%S");
     let safe_name = sanitize_filename(app_name);
@@ -994,7 +1160,11 @@ pub fn export_registry_backup(
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
     fs::write(&out_path, bytes)?;
-    Ok(Some(out_path))
+    Ok(RegistryBackupExportResult {
+        backup_path: Some(out_path),
+        complete: overall_complete,
+        items: item_statuses,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1002,8 +1172,13 @@ pub fn export_registry_backup(
     items: &[LeftoverItem],
     app_name: &str,
     backup_dir: &Path,
-) -> CoreResult<Option<PathBuf>> {
-    export_plist_backup(items, app_name, backup_dir)
+) -> CoreResult<RegistryBackupExportResult> {
+    let backup_path = export_plist_backup(items, app_name, backup_dir)?;
+    Ok(RegistryBackupExportResult {
+        backup_path,
+        complete: true,
+        items: Vec::new(),
+    })
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -1011,38 +1186,109 @@ pub fn export_registry_backup(
     _items: &[LeftoverItem],
     _app_name: &str,
     _backup_dir: &Path,
-) -> CoreResult<Option<PathBuf>> {
-    Ok(None)
+) -> CoreResult<RegistryBackupExportResult> {
+    Ok(RegistryBackupExportResult {
+        backup_path: None,
+        complete: true,
+        items: Vec::new(),
+    })
 }
 
 #[cfg(windows)]
-fn export_key_recursive(
-    key: &RegKey,
+fn export_key_recursive_checked(
+    key: &dyn RegistryExportKey,
     hive_long: &str,
     subkey: &str,
     out: &mut String,
-    visited: &mut HashSet<String>,
+    emitted_keys: &mut HashSet<String>,
     depth: usize,
+    issues: &mut Vec<RegistryBackupIssue>,
 ) {
-    if depth > 24 {
-        return;
-    }
     let full = format!("{}\\{}", hive_long, subkey);
-    let canonical = full.to_lowercase();
-    if !visited.insert(canonical) {
+    if depth > MAX_REGISTRY_EXPORT_DEPTH {
+        issues.push(RegistryBackupIssue {
+            key_path: full,
+            kind: RegistryBackupIssueKind::DepthLimitExceeded,
+            detail: format!(
+                "Registry key tree exceeded maximum backup depth ({})",
+                MAX_REGISTRY_EXPORT_DEPTH
+            ),
+        });
         return;
     }
 
-    out.push_str(&format!("[{}]\r\n", full));
-    for (name, val) in key.enum_values().flatten() {
-        out.push_str(&format_reg_value_line(&name, &val));
-    }
-    out.push_str("\r\n");
+    let canonical = full.to_lowercase();
+    let should_emit = emitted_keys.insert(canonical);
 
-    for sub_name in key.enum_keys().flatten() {
-        if let Ok(child) = key.open_subkey_with_flags(&sub_name, KEY_READ) {
-            let child_path = format!("{}\\{}", subkey, sub_name);
-            export_key_recursive(&child, hive_long, &child_path, out, visited, depth + 1);
+    if should_emit {
+        out.push_str(&format!("[{}]\r\n", full));
+    }
+
+    for val_res in key.enum_values() {
+        match val_res {
+            Ok((name, val)) => {
+                if should_emit {
+                    out.push_str(&format_reg_value_line(&name, &val));
+                }
+            }
+            Err(err) => {
+                issues.push(RegistryBackupIssue {
+                    key_path: full.clone(),
+                    kind: RegistryBackupIssueKind::ValueEnumFailed,
+                    detail: format!("Failed to enumerate registry values: {}", err),
+                });
+            }
+        }
+    }
+
+    if should_emit {
+        out.push_str("\r\n");
+    }
+
+    for sub_res in key.enum_subkey_names() {
+        match sub_res {
+            Ok(sub_name) => {
+                let child_path = format!("{}\\{}", subkey, sub_name);
+                let child_full = format!("{}\\{}", hive_long, child_path);
+                if depth + 1 > MAX_REGISTRY_EXPORT_DEPTH {
+                    issues.push(RegistryBackupIssue {
+                        key_path: child_full,
+                        kind: RegistryBackupIssueKind::DepthLimitExceeded,
+                        detail: format!(
+                            "Subkey exceeded maximum backup depth ({})",
+                            MAX_REGISTRY_EXPORT_DEPTH
+                        ),
+                    });
+                    continue;
+                }
+                match key.open_subkey(&sub_name) {
+                    Ok(child) => {
+                        export_key_recursive_checked(
+                            child.as_ref(),
+                            hive_long,
+                            &child_path,
+                            out,
+                            emitted_keys,
+                            depth + 1,
+                            issues,
+                        );
+                    }
+                    Err(err) => {
+                        issues.push(RegistryBackupIssue {
+                            key_path: child_full,
+                            kind: RegistryBackupIssueKind::KeyOpenFailed,
+                            detail: format!("Failed to open subkey for backup: {}", err),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                issues.push(RegistryBackupIssue {
+                    key_path: full.clone(),
+                    kind: RegistryBackupIssueKind::SubkeyEnumFailed,
+                    detail: format!("Failed to enumerate subkeys: {}", err),
+                });
+            }
         }
     }
 }
@@ -1169,11 +1415,53 @@ pub fn delete_registry_item(_full_path: &str, _value_name: Option<&str>) -> Core
 
 /// Delete a file or directory safely. Returns `Ok(true)` if scheduled for deletion on reboot,
 /// `Ok(false)` if deleted immediately.
+///
+/// When `use_recycle_bin` is `true`, failure to move the item to the Recycle Bin preserves the
+/// original item untouched and returns `CoreError::RecycleBinFailed` without falling back to
+/// permanent deletion or reboot deletion.
 pub fn delete_fs_item(
     path: &Path,
     use_recycle_bin: bool,
     schedule_reboot_on_lock: bool,
 ) -> CoreResult<bool> {
+    delete_fs_item_with(
+        path,
+        use_recycle_bin,
+        schedule_reboot_on_lock,
+        |p| trash::delete(p).map_err(|e| e.to_string()),
+        permanent_delete_fs_item,
+        schedule_delete_on_reboot,
+    )
+}
+
+fn permanent_delete_fs_item(path: &Path) -> std::io::Result<()> {
+    let is_symlink = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_symlink {
+        fs::remove_file(path)
+    } else if path.is_dir() {
+        clear_readonly_recursive(path);
+        fs::remove_dir_all(path)
+    } else {
+        clear_readonly_single(path);
+        fs::remove_file(path)
+    }
+}
+
+pub fn delete_fs_item_with<FTrash, FDirect, FReboot>(
+    path: &Path,
+    use_recycle_bin: bool,
+    schedule_reboot_on_lock: bool,
+    mut trash_fn: FTrash,
+    mut direct_delete_fn: FDirect,
+    mut reboot_delete_fn: FReboot,
+) -> CoreResult<bool>
+where
+    FTrash: FnMut(&Path) -> Result<(), String>,
+    FDirect: FnMut(&Path) -> std::io::Result<()>,
+    FReboot: FnMut(&Path) -> CoreResult<()>,
+{
     if is_protected_path(path) {
         return Err(CoreError::SafetyBlocked(format!(
             "Protected system path cannot be deleted: {}",
@@ -1186,24 +1474,18 @@ pub fn delete_fs_item(
         return Ok(false);
     }
 
-    if use_recycle_bin && trash::delete(path).is_ok() {
-        return Ok(false);
+    if use_recycle_bin {
+        return match trash_fn(path) {
+            Ok(()) => Ok(false),
+            Err(err) => Err(CoreError::RecycleBinFailed(format!(
+                "Failed to move {} to Recycle Bin ({}). Original item was kept; choose permanent deletion explicitly to remove it.",
+                path.display(),
+                err
+            ))),
+        };
     }
 
-    let is_symlink = symlink_meta
-        .as_ref()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-
-    let remove_res = if is_symlink {
-        fs::remove_file(path)
-    } else if path.is_dir() {
-        clear_readonly_recursive(path);
-        fs::remove_dir_all(path)
-    } else {
-        clear_readonly_single(path);
-        fs::remove_file(path)
-    };
+    let remove_res = direct_delete_fn(path);
 
     match remove_res {
         Ok(()) => Ok(false),
@@ -1211,14 +1493,14 @@ pub fn delete_fs_item(
             #[cfg(windows)]
             {
                 let os_code = err.raw_os_error();
-                // ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), ERROR_ACCESS_DENIED (5)
+                // ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), ERROR_DIR_NOT_EMPTY (145)
                 if schedule_reboot_on_lock && matches!(os_code, Some(32) | Some(33) | Some(145)) {
-                    schedule_delete_on_reboot(path)?;
+                    reboot_delete_fn(path)?;
                     return Ok(true);
                 }
                 if os_code == Some(5) || err.kind() == std::io::ErrorKind::PermissionDenied {
                     if schedule_reboot_on_lock && is_process_elevated() {
-                        schedule_delete_on_reboot(path)?;
+                        reboot_delete_fn(path)?;
                         return Ok(true);
                     }
                     return Err(CoreError::ElevationRequired(format!(
@@ -1229,7 +1511,7 @@ pub fn delete_fs_item(
             }
             #[cfg(target_os = "macos")]
             {
-                let _ = schedule_reboot_on_lock;
+                let _ = (&schedule_reboot_on_lock, &mut reboot_delete_fn);
                 let os_code = err.raw_os_error();
                 if matches!(os_code, Some(libc::EACCES) | Some(libc::EPERM))
                     || err.kind() == std::io::ErrorKind::PermissionDenied
@@ -1242,7 +1524,7 @@ pub fn delete_fs_item(
             }
             #[cfg(all(not(windows), not(target_os = "macos")))]
             {
-                let _ = schedule_reboot_on_lock;
+                let _ = (&schedule_reboot_on_lock, &mut reboot_delete_fn);
                 if err.kind() == std::io::ErrorKind::PermissionDenied {
                     return Err(CoreError::ElevationRequired(format!(
                         "Access denied deleting {}",
@@ -2004,8 +2286,10 @@ mod tests {
             requires_elevation: false,
         };
 
-        let backup = export_registry_backup(&[item], "Sandbox Test", dir.path())
-            .unwrap()
+        let export_res = export_registry_backup(&[item], "Sandbox Test", dir.path()).unwrap();
+        assert!(export_res.complete);
+        let backup = export_res
+            .backup_path
             .expect("backup file should be created");
         assert!(backup.exists());
         let raw = fs::read(&backup).unwrap();
@@ -2043,5 +2327,236 @@ mod tests {
         let reboot = delete_fs_item(&target, false, false).unwrap();
         assert!(!reboot);
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn test_recycle_bin_failure_preserves_original_and_skips_direct_and_reboot_delete() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("important_readonly.txt");
+        fs::write(&file, b"keep-me-intact").unwrap();
+
+        // Mark readonly to ensure recycle failure does not even mutate file attributes.
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+
+        let mut direct_delete_called = false;
+        let mut reboot_delete_called = false;
+
+        let res = delete_fs_item_with(
+            &file,
+            true,
+            true,
+            |_| Err("Simulated SHFileOperation Recycle Bin failure".to_string()),
+            |_| {
+                direct_delete_called = true;
+                Ok(())
+            },
+            |_| {
+                reboot_delete_called = true;
+                Ok(())
+            },
+        );
+
+        assert!(
+            matches!(res, Err(CoreError::RecycleBinFailed(_))),
+            "Expected RecycleBinFailed, got {:?}",
+            res
+        );
+        assert!(
+            !direct_delete_called,
+            "Direct permanent deletion must not run when Recycle Bin fails"
+        );
+        assert!(
+            !reboot_delete_called,
+            "Reboot deletion must not run when Recycle Bin fails"
+        );
+        assert!(file.exists(), "Original file must remain intact");
+        assert_eq!(fs::read(&file).unwrap(), b"keep-me-intact");
+        assert!(
+            fs::metadata(&file).unwrap().permissions().readonly(),
+            "Readonly attribute must not be cleared on Recycle Bin failure"
+        );
+
+        // Explicit permanent deletion choice (use_recycle_bin = false) should remove the file.
+        let perm_res = delete_fs_item(&file, false, false).unwrap();
+        assert!(!perm_res);
+        assert!(!file.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_export_registry_backup_detects_depth_truncation_over_24_levels() {
+        struct RegCleanupGuard(String);
+        impl Drop for RegCleanupGuard {
+            fn drop(&mut self) {
+                let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+                let _ = hkcu.delete_subkey_all(&self.0);
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let root_subkey = format!("Software\\Unbind_DepthTest_{}", uuid::Uuid::new_v4().simple());
+        let _guard = RegCleanupGuard(root_subkey.clone());
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let mut current = root_subkey.clone();
+        for level in 0..=26 {
+            let (k, _) = hkcu.create_subkey(&current).unwrap();
+            k.set_value("Level", &(level as u32)).unwrap();
+            if level < 26 {
+                current = format!("{}\\L{:02}", current, level + 1);
+            }
+        }
+
+        let item = LeftoverItem {
+            id: "deep-1".into(),
+            kind: LeftoverKind::RegistryKey,
+            path: format!("HKCU\\{}", root_subkey),
+            value_name: None,
+            size_bytes: 0,
+            confidence: crate::models::ConfidenceLevel::High,
+            reason: "Deep tree test".into(),
+            reason_code: "unit_test".into(),
+            reason_param: None,
+            selected_by_default: true,
+            requires_elevation: false,
+        };
+
+        let result = export_registry_backup(&[item], "DeepTreeApp", dir.path()).unwrap();
+        assert!(!result.complete, "Backup exceeding depth 24 must be marked incomplete");
+        assert_eq!(result.items.len(), 1);
+        assert!(!result.items[0].complete);
+        assert!(
+            result.items[0]
+                .issues
+                .iter()
+                .any(|i| i.kind == RegistryBackupIssueKind::DepthLimitExceeded
+                    && i.key_path.contains("\\L25")),
+            "Expected DepthLimitExceeded issue mentioning L25, got {:?}",
+            result.items[0].issues
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_export_registry_backup_detects_subkey_open_and_enum_failures() {
+        struct FaultyKey {
+            fail_subkey_name: Option<String>,
+            fail_enum_keys: bool,
+            fail_enum_values: bool,
+        }
+
+        impl RegistryExportKey for FaultyKey {
+            fn enum_values(&self) -> Vec<std::io::Result<(String, RegValue<'_>)>> {
+                if self.fail_enum_values {
+                    vec![Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated value enum error",
+                    ))]
+                } else {
+                    Vec::new()
+                }
+            }
+
+            fn enum_subkey_names(&self) -> Vec<std::io::Result<String>> {
+                if self.fail_enum_keys {
+                    vec![Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated subkey enum error",
+                    ))]
+                } else if let Some(ref name) = self.fail_subkey_name {
+                    vec![Ok(name.clone())]
+                } else {
+                    Vec::new()
+                }
+            }
+
+            fn open_subkey(&self, name: &str) -> std::io::Result<Box<dyn RegistryExportKey>> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("access denied opening {}", name),
+                ))
+            }
+
+            fn get_raw_value(&self, _name: &str) -> std::io::Result<RegValue<'_>> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied reading value",
+                ))
+            }
+        }
+
+        struct FaultyReader;
+        impl RegistryExportReader for FaultyReader {
+            fn open_root_key(
+                &self,
+                _hive: &str,
+                subkey: &str,
+            ) -> std::io::Result<Box<dyn RegistryExportKey>> {
+                if subkey.ends_with("OpenFail") {
+                    Ok(Box::new(FaultyKey {
+                        fail_subkey_name: Some("ProtectedChild".to_string()),
+                        fail_enum_keys: false,
+                        fail_enum_values: false,
+                    }))
+                } else {
+                    Ok(Box::new(FaultyKey {
+                        fail_subkey_name: None,
+                        fail_enum_keys: true,
+                        fail_enum_values: true,
+                    }))
+                }
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let items = vec![
+            LeftoverItem {
+                id: "k1".into(),
+                kind: LeftoverKind::RegistryKey,
+                path: "HKCU\\Software\\TestOpenFail".into(),
+                value_name: None,
+                size_bytes: 0,
+                confidence: crate::models::ConfidenceLevel::High,
+                reason: "test".into(),
+                reason_code: "test".into(),
+                reason_param: None,
+                selected_by_default: true,
+                requires_elevation: false,
+            },
+            LeftoverItem {
+                id: "k2".into(),
+                kind: LeftoverKind::RegistryKey,
+                path: "HKCU\\Software\\TestEnumFail".into(),
+                value_name: None,
+                size_bytes: 0,
+                confidence: crate::models::ConfidenceLevel::High,
+                reason: "test".into(),
+                reason_code: "test".into(),
+                reason_param: None,
+                selected_by_default: true,
+                requires_elevation: false,
+            },
+        ];
+
+        let res = export_registry_backup_with_reader(&items, "FaultTest", dir.path(), &FaultyReader)
+            .unwrap();
+        assert!(!res.complete);
+        assert_eq!(res.items.len(), 2);
+        assert!(!res.items[0].complete);
+        assert!(res.items[0].issues.iter().any(|i| {
+            i.kind == RegistryBackupIssueKind::KeyOpenFailed
+                && i.key_path.ends_with("\\ProtectedChild")
+        }));
+        assert!(!res.items[1].complete);
+        assert!(res.items[1]
+            .issues
+            .iter()
+            .any(|i| i.kind == RegistryBackupIssueKind::SubkeyEnumFailed));
+        assert!(res.items[1]
+            .issues
+            .iter()
+            .any(|i| i.kind == RegistryBackupIssueKind::ValueEnumFailed));
     }
 }

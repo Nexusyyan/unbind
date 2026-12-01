@@ -321,8 +321,8 @@
     "closeRunning": "一键关闭运行进程",
     "runningClosed": "相关运行进程已关闭。",
     "quietMode": "静默卸载模式（跳过原厂交互界面，适用支持静默参数的软件）",
-    "useRecycleBin": "删除文件时移入回收站（更安全，可随时恢复）",
-    "useTrashMac": "删除文件时移入废纸篓（更安全，可随时恢复）",
+    "useRecycleBin": "删除文件时移入回收站（回收失败时保留原文件，不自动永久删除）",
+    "useTrashMac": "删除文件时移入废纸篓（移入失败时保留原文件，不自动永久删除）",
     "backupRegistry": "删除注册表前自动导出 .reg 备份文件",
     "backupPlistMac": "删除前自动备份偏好设置与 LaunchAgent 的 .plist 配置",
     "createRestorePoint": "清理前创建 Windows 系统还原点",
@@ -367,7 +367,13 @@
     "cancel": "取消",
     "checkLocks": "检查占用进程",
     "locksDetected": "以下进程正在占用目标文件：",
-    "killAndRetry": "结束占用进程"
+    "killAndRetry": "结束占用进程",
+    "recycleFailedNotice": "部分文件移入回收站失败，已原样保留。如需永久删除，请另行确认。",
+    "permanentDeleteFailed": "永久删除回收失败项",
+    "permanentDeleteConfirmTitle": "确认永久删除",
+    "permanentDeleteConfirmDesc": "确定跳过回收站并永久删除这些回收失败的文件吗？该操作不可撤销。",
+    "incompleteBackupTitle": "注册表备份不完整，已阻止删除",
+    "incompleteBackupDesc": "以下注册表键树未能完整导出备份，已跳过删除以防止数据丢失："
   },
   "leftoverReasons": {
     "remaining_install_dir": "残留的安装目录",

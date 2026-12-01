@@ -11,6 +11,8 @@ pub enum CoreError {
     WinApi(String),
     #[error("Safety guardrail blocked operation: {0}")]
     SafetyBlocked(String),
+    #[error("Recycle Bin deletion failed (original preserved): {0}")]
+    RecycleBinFailed(String),
     #[error("Elevation required for operation: {0}")]
     ElevationRequired(String),
     #[error("Invalid input: {0}")]
@@ -186,6 +188,44 @@ impl Default for CleanupOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RegistryBackupIssueKind {
+    InvalidPath,
+    KeyOpenFailed,
+    DepthLimitExceeded,
+    SubkeyEnumFailed,
+    ValueEnumFailed,
+    ValueReadFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryBackupIssue {
+    pub key_path: String,
+    pub kind: RegistryBackupIssueKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryBackupItemStatus {
+    pub item_id: String,
+    pub path: String,
+    pub value_name: Option<String>,
+    pub complete: bool,
+    pub not_found: bool,
+    pub issues: Vec<RegistryBackupIssue>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryBackupExportResult {
+    pub backup_path: Option<std::path::PathBuf>,
+    pub complete: bool,
+    pub items: Vec<RegistryBackupItemStatus>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanupItemResult {
@@ -194,6 +234,10 @@ pub struct CleanupItemResult {
     pub success: bool,
     pub scheduled_for_reboot: bool,
     pub error: Option<String>,
+    #[serde(default)]
+    pub recycle_bin_failed: bool,
+    #[serde(default)]
+    pub backup_incomplete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +250,8 @@ pub struct CleanupReport {
     pub reg_backup_path: Option<String>,
     pub restore_point_created: bool,
     pub details: Vec<CleanupItemResult>,
+    #[serde(default)]
+    pub incomplete_registry_backups: Vec<RegistryBackupItemStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

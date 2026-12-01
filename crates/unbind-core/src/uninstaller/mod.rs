@@ -6,14 +6,18 @@ pub mod macos_leftover;
 use crate::discovery::appx::remove_appx_package;
 use crate::models::{
     CleanupItemResult, CleanupOptions, CleanupReport, CoreError, CoreResult, InstalledApp,
-    LeftoverItem, LeftoverKind, UninstallExecutionResult,
+    LeftoverItem, LeftoverKind, RegistryBackupExportResult, RegistryBackupItemStatus,
+    UninstallExecutionResult,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::models::AppKind;
-use crate::safety::{
-    create_system_restore_point, delete_fs_item, delete_registry_item, export_registry_backup,
-};
+#[cfg(not(windows))]
+use crate::safety::export_registry_backup;
+#[cfg(windows)]
+use crate::safety::{export_registry_backup_with_reader, RegistryExportReader, WinRegExportReader};
+use crate::safety::{create_system_restore_point, delete_fs_item, delete_registry_item};
 use crate::unlocker::{find_locking_processes, terminate_processes};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Run an application's native uninstaller (Win32/MSI/Store on Windows, Homebrew Cask / review flow on macOS).
@@ -355,6 +359,66 @@ pub fn execute_cleanup(
     options: &CleanupOptions,
     backup_dir: &Path,
 ) -> CoreResult<CleanupReport> {
+    #[cfg(windows)]
+    {
+        execute_cleanup_with_hooks(
+            app_name,
+            items,
+            options,
+            backup_dir,
+            &WinRegExportReader,
+            delete_fs_item,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        execute_cleanup_inner(
+            app_name,
+            items,
+            options,
+            backup_dir,
+            || export_registry_backup(items, app_name, backup_dir),
+            delete_fs_item,
+        )
+    }
+}
+
+/// Execute cleanup with injectable registry backup reader and filesystem deletion hook
+/// (shared between production and isolated fault-injection tests).
+#[cfg(windows)]
+pub fn execute_cleanup_with_hooks<FFsDelete>(
+    app_name: &str,
+    items: &[LeftoverItem],
+    options: &CleanupOptions,
+    backup_dir: &Path,
+    reg_reader: &dyn RegistryExportReader,
+    fs_delete_fn: FFsDelete,
+) -> CoreResult<CleanupReport>
+where
+    FFsDelete: FnMut(&Path, bool, bool) -> CoreResult<bool>,
+{
+    execute_cleanup_inner(
+        app_name,
+        items,
+        options,
+        backup_dir,
+        || export_registry_backup_with_reader(items, app_name, backup_dir, reg_reader),
+        fs_delete_fn,
+    )
+}
+
+fn execute_cleanup_inner<FBackup, FFsDelete>(
+    app_name: &str,
+    items: &[LeftoverItem],
+    options: &CleanupOptions,
+    _backup_dir: &Path,
+    backup_fn: FBackup,
+    mut fs_delete_fn: FFsDelete,
+) -> CoreResult<CleanupReport>
+where
+    FBackup: FnOnce() -> CoreResult<RegistryBackupExportResult>,
+    FFsDelete: FnMut(&Path, bool, bool) -> CoreResult<bool>,
+{
     let mut restore_point_created = false;
     if options.create_restore_point {
         let desc = format!("Unbind - Before cleaning {}", app_name);
@@ -363,12 +427,27 @@ pub fn execute_cleanup(
         }
     }
 
-    let reg_backup_path = if options.backup_registry {
-        export_registry_backup(items, app_name, backup_dir)?
-            .map(|p| p.to_string_lossy().to_string())
+    let backup_result = if options.backup_registry {
+        Some(backup_fn()?)
     } else {
         None
     };
+
+    let reg_backup_path = backup_result
+        .as_ref()
+        .and_then(|r| r.backup_path.as_ref())
+        .map(|p| p.to_string_lossy().to_string());
+
+    let mut backup_status_by_id: HashMap<&str, &RegistryBackupItemStatus> = HashMap::new();
+    let mut incomplete_registry_backups: Vec<RegistryBackupItemStatus> = Vec::new();
+    if let Some(ref br) = backup_result {
+        for status in &br.items {
+            backup_status_by_id.insert(status.item_id.as_str(), status);
+            if !status.complete {
+                incomplete_registry_backups.push(status.clone());
+            }
+        }
+    }
 
     // Optionally unlock files before deleting.
     if options.terminate_locking_processes {
@@ -414,6 +493,39 @@ pub fn execute_cleanup(
     let mut details = Vec::with_capacity(ordered.len());
 
     for item in ordered {
+        let is_registry_backed_kind = matches!(
+            item.kind,
+            LeftoverKind::RegistryKey | LeftoverKind::RegistryValue | LeftoverKind::Service
+        );
+
+        if options.backup_registry && is_registry_backed_kind {
+            if let Some(status) = backup_status_by_id.get(item.id.as_str()) {
+                if !status.complete {
+                    let omitted: Vec<String> = status
+                        .issues
+                        .iter()
+                        .map(|iss| format!("{} ({})", iss.key_path, iss.detail))
+                        .collect();
+                    let err_msg = format!(
+                        "Registry backup incomplete for {}; deletion blocked. Omitted/failed keys: {}",
+                        item.path,
+                        omitted.join("; ")
+                    );
+                    failed += 1;
+                    details.push(CleanupItemResult {
+                        item_id: item.id.clone(),
+                        path: item.path.clone(),
+                        success: false,
+                        scheduled_for_reboot: false,
+                        error: Some(err_msg),
+                        recycle_bin_failed: false,
+                        backup_incomplete: true,
+                    });
+                    continue;
+                }
+            }
+        }
+
         let outcome = match item.kind {
             LeftoverKind::Service => delete_windows_service(&item.path).map(|()| false),
             LeftoverKind::RegistryKey => delete_registry_item(&item.path, None).map(|()| false),
@@ -435,7 +547,7 @@ pub fn execute_cleanup(
             LeftoverKind::Directory
             | LeftoverKind::File
             | LeftoverKind::Shortcut
-            | LeftoverKind::PreferencePlist => delete_fs_item(
+            | LeftoverKind::PreferencePlist => fs_delete_fn(
                 Path::new(&item.path),
                 options.use_recycle_bin,
                 options.schedule_reboot_on_lock,
@@ -457,9 +569,12 @@ pub fn execute_cleanup(
                     success: true,
                     scheduled_for_reboot: is_reboot,
                     error: None,
+                    recycle_bin_failed: false,
+                    backup_incomplete: false,
                 });
             }
             Err(err) => {
+                let is_recycle_fail = matches!(err, CoreError::RecycleBinFailed(_));
                 failed += 1;
                 details.push(CleanupItemResult {
                     item_id: item.id.clone(),
@@ -467,6 +582,8 @@ pub fn execute_cleanup(
                     success: false,
                     scheduled_for_reboot: false,
                     error: Some(err.to_string()),
+                    recycle_bin_failed: is_recycle_fail,
+                    backup_incomplete: false,
                 });
             }
         }
@@ -480,6 +597,7 @@ pub fn execute_cleanup(
         reg_backup_path,
         restore_point_created,
         details,
+        incomplete_registry_backups,
     })
 }
 
@@ -678,4 +796,307 @@ fn delete_windows_service(service_ref: &str) -> CoreResult<()> {
 #[cfg(not(windows))]
 fn delete_windows_service(_service_ref: &str) -> CoreResult<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ConfidenceLevel;
+    #[cfg(windows)]
+    use crate::models::RegistryBackupIssueKind;
+    use crate::safety::delete_fs_item_with;
+    #[cfg(windows)]
+    use crate::safety::RegistryExportKey;
+    use std::fs;
+    use tempfile::tempdir;
+    #[cfg(windows)]
+    use uuid::Uuid;
+    #[cfg(windows)]
+    use winreg::enums::*;
+    #[cfg(windows)]
+    use winreg::{RegKey, RegValue};
+
+    #[cfg(windows)]
+    struct RegCleanupGuard(String);
+    #[cfg(windows)]
+    impl Drop for RegCleanupGuard {
+        fn drop(&mut self) {
+            let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+            let _ = hkcu.delete_subkey_all(&self.0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_execute_cleanup_blocks_deep_registry_tree_when_backup_incomplete() {
+        let dir = tempdir().unwrap();
+        let deep_subkey = format!("Software\\Unbind_DeepBlock_{}", Uuid::new_v4().simple());
+        let shallow_subkey = format!("Software\\Unbind_ShallowOk_{}", Uuid::new_v4().simple());
+        let _guard_deep = RegCleanupGuard(deep_subkey.clone());
+        let _guard_shallow = RegCleanupGuard(shallow_subkey.clone());
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let mut cur = deep_subkey.clone();
+        for level in 0..=26 {
+            let (k, _) = hkcu.create_subkey(&cur).unwrap();
+            k.set_value("Depth", &(level as u32)).unwrap();
+            if level < 26 {
+                cur = format!("{}\\D{:02}", cur, level + 1);
+            }
+        }
+        let deepest_subkey = cur.clone();
+
+        let (sk, _) = hkcu.create_subkey(&shallow_subkey).unwrap();
+        sk.set_value("Name", &"Shallow").unwrap();
+        drop(sk);
+
+        let items = vec![
+            LeftoverItem {
+                id: "deep".into(),
+                kind: LeftoverKind::RegistryKey,
+                path: format!("HKCU\\{}", deep_subkey),
+                value_name: None,
+                size_bytes: 0,
+                confidence: ConfidenceLevel::High,
+                reason: "Deep key".into(),
+                reason_code: "test".into(),
+                reason_param: None,
+                selected_by_default: true,
+                requires_elevation: false,
+            },
+            LeftoverItem {
+                id: "shallow".into(),
+                kind: LeftoverKind::RegistryKey,
+                path: format!("HKCU\\{}", shallow_subkey),
+                value_name: None,
+                size_bytes: 0,
+                confidence: ConfidenceLevel::High,
+                reason: "Shallow key".into(),
+                reason_code: "test".into(),
+                reason_param: None,
+                selected_by_default: true,
+                requires_elevation: false,
+            },
+        ];
+
+        let opts = CleanupOptions {
+            use_recycle_bin: false,
+            backup_registry: true,
+            create_restore_point: false,
+            schedule_reboot_on_lock: false,
+            terminate_locking_processes: false,
+        };
+
+        let report = execute_cleanup("DeepTreeCheck", &items, &opts, dir.path()).unwrap();
+        assert_eq!(report.succeeded, 1, "Shallow key should still be deleted");
+        assert_eq!(report.failed, 1, "Deep key deletion must be blocked");
+        assert_eq!(report.incomplete_registry_backups.len(), 1);
+        assert_eq!(report.incomplete_registry_backups[0].item_id, "deep");
+        assert!(report.incomplete_registry_backups[0]
+            .issues
+            .iter()
+            .any(|i| i.kind == RegistryBackupIssueKind::DepthLimitExceeded));
+
+        let deep_detail = report.details.iter().find(|d| d.item_id == "deep").unwrap();
+        assert!(!deep_detail.success);
+        assert!(deep_detail.backup_incomplete);
+        assert!(deep_detail
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("D25"));
+
+        // Verify deep tree was preserved completely intact (including level 26), while shallow was deleted.
+        assert!(hkcu.open_subkey(&deep_subkey).is_ok());
+        assert!(hkcu.open_subkey(&deepest_subkey).is_ok());
+        assert!(hkcu.open_subkey(&shallow_subkey).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_execute_cleanup_blocks_registry_tree_on_subkey_read_failure() {
+        struct FailChildKey {
+            inner: Box<dyn RegistryExportKey>,
+            blocked_child: String,
+        }
+
+        impl RegistryExportKey for FailChildKey {
+            fn enum_values(&self) -> Vec<std::io::Result<(String, RegValue<'_>)>> {
+                self.inner.enum_values()
+            }
+
+            fn enum_subkey_names(&self) -> Vec<std::io::Result<String>> {
+                self.inner.enum_subkey_names()
+            }
+
+            fn open_subkey(&self, name: &str) -> std::io::Result<Box<dyn RegistryExportKey>> {
+                if name.eq_ignore_ascii_case(&self.blocked_child) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Simulated ACL deny on subkey",
+                    ));
+                }
+                let child = self.inner.open_subkey(name)?;
+                Ok(Box::new(FailChildKey {
+                    inner: child,
+                    blocked_child: self.blocked_child.clone(),
+                }))
+            }
+
+            fn get_raw_value(&self, name: &str) -> std::io::Result<RegValue<'_>> {
+                self.inner.get_raw_value(name)
+            }
+        }
+
+        struct FailChildReader {
+            blocked_child: String,
+        }
+
+        impl RegistryExportReader for FailChildReader {
+            fn open_root_key(
+                &self,
+                hive: &str,
+                subkey: &str,
+            ) -> std::io::Result<Box<dyn RegistryExportKey>> {
+                let inner = WinRegExportReader.open_root_key(hive, subkey)?;
+                Ok(Box::new(FailChildKey {
+                    inner,
+                    blocked_child: self.blocked_child.clone(),
+                }))
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let root_subkey = format!("Software\\Unbind_ReadFail_{}", Uuid::new_v4().simple());
+        let _guard = RegCleanupGuard(root_subkey.clone());
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (good, _) = hkcu.create_subkey(format!("{}\\GoodSub", root_subkey)).unwrap();
+        good.set_value("Ok", &"1").unwrap();
+        let (locked, _) = hkcu.create_subkey(format!("{}\\LockedSub", root_subkey)).unwrap();
+        locked.set_value("Secret", &"Keep").unwrap();
+        drop(good);
+        drop(locked);
+
+        let item = LeftoverItem {
+            id: "tree-1".into(),
+            kind: LeftoverKind::RegistryKey,
+            path: format!("HKCU\\{}", root_subkey),
+            value_name: None,
+            size_bytes: 0,
+            confidence: ConfidenceLevel::High,
+            reason: "Subkey fail test".into(),
+            reason_code: "test".into(),
+            reason_param: None,
+            selected_by_default: true,
+            requires_elevation: false,
+        };
+
+        let opts = CleanupOptions {
+            use_recycle_bin: false,
+            backup_registry: true,
+            create_restore_point: false,
+            schedule_reboot_on_lock: false,
+            terminate_locking_processes: false,
+        };
+        let reader = FailChildReader {
+            blocked_child: "LockedSub".to_string(),
+        };
+
+        let report = execute_cleanup_with_hooks(
+            "SubkeyReadFail",
+            &[item],
+            &opts,
+            dir.path(),
+            &reader,
+            delete_fs_item,
+        )
+        .unwrap();
+
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.incomplete_registry_backups.len(), 1);
+        assert!(report.incomplete_registry_backups[0].issues.iter().any(|i| {
+            i.kind == RegistryBackupIssueKind::KeyOpenFailed && i.key_path.ends_with("\\LockedSub")
+        }));
+        assert!(report.details[0].backup_incomplete);
+        // Entire key tree must remain untouched in HKCU!
+        assert!(hkcu.open_subkey(&root_subkey).is_ok());
+        assert!(hkcu.open_subkey(format!("{}\\LockedSub", root_subkey)).is_ok());
+    }
+
+    #[test]
+    fn test_execute_cleanup_recycle_failure_requires_explicit_permanent_delete() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("protected_by_recycle.dat");
+        fs::write(&file, b"precious-data").unwrap();
+
+        let item = LeftoverItem {
+            id: "fs-1".into(),
+            kind: LeftoverKind::File,
+            path: file.to_string_lossy().to_string(),
+            value_name: None,
+            size_bytes: 13,
+            confidence: ConfidenceLevel::High,
+            reason: "Test file".into(),
+            reason_code: "test".into(),
+            reason_param: None,
+            selected_by_default: true,
+            requires_elevation: false,
+        };
+
+        let recycle_opts = CleanupOptions {
+            use_recycle_bin: true,
+            backup_registry: false,
+            create_restore_point: false,
+            schedule_reboot_on_lock: true,
+            terminate_locking_processes: false,
+        };
+
+        let mut direct_ran = false;
+        let mut reboot_ran = false;
+        let report = execute_cleanup_inner(
+            "RecycleFailApp",
+            std::slice::from_ref(&item),
+            &recycle_opts,
+            dir.path(),
+            || Ok(RegistryBackupExportResult::default()),
+            |p, use_recycle, sched_reboot| {
+                delete_fs_item_with(
+                    p,
+                    use_recycle,
+                    sched_reboot,
+                    |_| Err("Recycle Bin disabled on volume".to_string()),
+                    |_| {
+                        direct_ran = true;
+                        Ok(())
+                    },
+                    |_| {
+                        reboot_ran = true;
+                        Ok(())
+                    },
+                )
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.succeeded, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.scheduled_for_reboot, 0);
+        assert!(report.details[0].recycle_bin_failed);
+        assert!(!direct_ran);
+        assert!(!reboot_ran);
+        assert!(file.exists());
+        assert_eq!(fs::read(&file).unwrap(), b"precious-data");
+
+        // Separate explicit user choice: use_recycle_bin = false permanently removes the file.
+        let perm_opts = CleanupOptions {
+            use_recycle_bin: false,
+            ..recycle_opts
+        };
+        let perm_report = execute_cleanup("RecycleFailApp", &[item], &perm_opts, dir.path()).unwrap();
+        assert_eq!(perm_report.succeeded, 1);
+        assert_eq!(perm_report.failed, 0);
+        assert!(!file.exists());
+    }
 }

@@ -37,6 +37,7 @@ import type {
 import { formatBytes } from "../utils/format";
 import { formatLeftoverReason } from "../utils/leftoverReason";
 import { isMacPlatform, resolveCapabilities } from "../utils/platform";
+import { ConfirmDialog } from "./ConfirmDialog";
 
 type WizardStage = "prepare" | "uninstalling" | "scanning" | "review" | "cleaning" | "done";
 
@@ -94,6 +95,8 @@ export function UninstallWizardModal({
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
   const [locks, setLocks] = useState<LockingProcessInfo[]>([]);
   const [checkingLocks, setCheckingLocks] = useState(false);
+  const [lastChosenItems, setLastChosenItems] = useState<LeftoverItem[]>([]);
+  const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
   const [report, setReport] = useState<CleanupReport | null>(null);
   const [didModify, setDidModify] = useState(false);
 
@@ -222,6 +225,7 @@ export function UninstallWizardModal({
       onClose(didModify);
       return;
     }
+    setLastChosenItems(chosen);
     setStage("cleaning");
     setErrorMsg(null);
     try {
@@ -233,6 +237,43 @@ export function UninstallWizardModal({
     } catch (err) {
       setErrorMsg(String(err));
       setStage("review");
+    }
+  };
+
+  const recycleFailedItems = useMemo(() => {
+    if (!report) return [];
+    const failedIds = new Set(
+      report.details.filter((d) => !d.success && d.recycleBinFailed).map((d) => d.itemId),
+    );
+    return lastChosenItems.filter((item) => failedIds.has(item.id));
+  }, [report, lastChosenItems]);
+
+  const handleConfirmPermanentDelete = async () => {
+    setConfirmPermanentDelete(false);
+    if (recycleFailedItems.length === 0 || !report) return;
+    setStage("cleaning");
+    setErrorMsg(null);
+    try {
+      const retryRes = await api.cleanLeftovers(app.name, recycleFailedItems, {
+        ...options,
+        useRecycleBin: false,
+      });
+      const retryById = new Map(retryRes.details.map((d) => [d.itemId, d]));
+      const mergedDetails = report.details.map((d) => retryById.get(d.itemId) ?? d);
+      setReport({
+        ...report,
+        succeeded: mergedDetails.filter((d) => d.success).length,
+        failed: mergedDetails.filter((d) => !d.success).length,
+        scheduledForReboot: mergedDetails.filter((d) => d.scheduledForReboot).length,
+        freedBytes: report.freedBytes + retryRes.freedBytes,
+        details: mergedDetails,
+      });
+      setDidModify(true);
+      onStatusRefresh();
+      setStage("done");
+    } catch (err) {
+      setErrorMsg(String(err));
+      setStage("done");
     }
   };
 
@@ -936,6 +977,50 @@ export function UninstallWizardModal({
                 />
               </div>
 
+              {report.incompleteRegistryBackups && report.incompleteRegistryBackups.length > 0 && (
+                <div className="space-y-2 rounded-[12px] border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3.5 text-[12px] text-[var(--warning-text)]">
+                  <div className="flex items-center gap-2 font-medium">
+                    <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.5} />
+                    <span>{dict.wizard.incompleteBackupTitle}</span>
+                  </div>
+                  <p className="text-[11.5px] opacity-90">{dict.wizard.incompleteBackupDesc}</p>
+                  <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-[8px] border border-[var(--warning-border)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] text-[var(--text-primary)]">
+                    {report.incompleteRegistryBackups.map((st) => (
+                      <div key={st.itemId}>
+                        <div className="font-medium">{st.path}</div>
+                        {st.issues.map((iss, idx) => (
+                          <div
+                            key={`${st.itemId}-${idx}`}
+                            className="pl-3 text-[10.5px] text-[var(--text-secondary)]"
+                          >
+                            - {iss.keyPath}: {iss.detail}
+                          </div>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {recycleFailedItems.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3.5 text-[12px] text-[var(--warning-text)]">
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} />
+                    <span>{dict.wizard.recycleFailedNotice}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmPermanentDelete(true)}
+                    className="ui-btn-danger-subtle h-7.5 shrink-0 px-2.5 text-[11.5px]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span className="num-tabular">
+                      {dict.wizard.permanentDeleteFailed} ({recycleFailedItems.length})
+                    </span>
+                  </button>
+                </div>
+              )}
+
               {report.details.some((d) => !d.success) && (
                 <div className="max-h-40 space-y-1 overflow-y-auto rounded-[12px] border border-[var(--danger-border)] bg-[var(--danger-bg-hover)] p-3 text-[11.5px]">
                   {report.details
@@ -1031,6 +1116,18 @@ export function UninstallWizardModal({
           </div>
         </div>
       </div>
+      {confirmPermanentDelete && (
+        <ConfirmDialog
+          title={dict.wizard.permanentDeleteConfirmTitle}
+          description={dict.wizard.permanentDeleteConfirmDesc}
+          detail={recycleFailedItems.map((i) => i.path).join("\n")}
+          confirmLabel={dict.wizard.permanentDeleteFailed}
+          cancelLabel={dict.common.cancel}
+          danger
+          onCancel={() => setConfirmPermanentDelete(false)}
+          onConfirm={() => void handleConfirmPermanentDelete()}
+        />
+      )}
     </div>
   );
 }

@@ -321,8 +321,8 @@
     "closeRunning": "Close Running Processes",
     "runningClosed": "Running processes closed.",
     "quietMode": "Quiet / Silent Uninstall (skip vendor wizard UI when supported)",
-    "useRecycleBin": "Send deleted files to Recycle Bin (safer)",
-    "useTrashMac": "Move deleted files to Trash (safer)",
+    "useRecycleBin": "Send deleted files to Recycle Bin (keep originals if Recycle Bin fails)",
+    "useTrashMac": "Move deleted files to Trash (keep originals if Trash fails)",
     "backupRegistry": "Auto-export registry keys to .reg backup before deleting",
     "backupPlistMac": "Auto-backup preference & LaunchAgent .plist files before deleting",
     "createRestorePoint": "Create Windows System Restore Point before cleanup",
@@ -367,7 +367,13 @@
     "cancel": "Cancel",
     "checkLocks": "Check File Locks",
     "locksDetected": "Processes locking target files:",
-    "killAndRetry": "Terminate Processes"
+    "killAndRetry": "Terminate Processes",
+    "recycleFailedNotice": "Some files could not be moved to Recycle Bin and were kept intact. Permanent deletion requires explicit confirmation.",
+    "permanentDeleteFailed": "Permanently Delete Failed Items",
+    "permanentDeleteConfirmTitle": "Confirm Permanent Deletion",
+    "permanentDeleteConfirmDesc": "Bypass the Recycle Bin and permanently delete the items that failed to recycle? This action cannot be undone.",
+    "incompleteBackupTitle": "Registry Deletion Blocked (Incomplete Backup)",
+    "incompleteBackupDesc": "One or more registry key trees could not be backed up completely and were left untouched:"
   },
   "leftoverReasons": {
     "remaining_install_dir": "Remaining installation directory",
