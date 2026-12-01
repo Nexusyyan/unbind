@@ -4,6 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, isTauriRuntime } from "./api/client";
 import { AppListView } from "./components/AppListView";
 import { BackupsView } from "./components/BackupsView";
+import { BaselineDiffModal } from "./components/BaselineDiffModal";
 import { BatchUninstallModal } from "./components/BatchUninstallModal";
 import { DevCacheView } from "./components/DevCacheView";
 import { DropActionModal } from "./components/DropActionModal";
@@ -166,6 +167,8 @@ export function App() {
   isMacRef.current = isMac;
   const capabilitiesRef = useRef(capabilities);
   capabilitiesRef.current = capabilities;
+
+  const [baselineModalOpen, setBaselineModalOpen] = useState(false);
 
   const locale = useMemo(() => resolveLocale(settings.language), [settings.language]);
   const dict = useMemo(() => getDict(locale), [locale]);
@@ -1056,6 +1059,7 @@ export function App() {
                 setBatchModalState({ apps: selected, quiet })
               }
               onCleanBrokenEntries={handleCleanBrokenEntries}
+              onOpenBaselineDiff={() => setBaselineModalOpen(true)}
               onExport={handleExport}
               onCheckLocks={handleCheckLocksForApp}
               onNotify={notify}
@@ -1236,6 +1240,20 @@ export function App() {
               preloadedLeftovers: leftovers,
             });
           }}
+        />
+      )}
+
+      {/* Inventory Baseline Diff Modal */}
+      {baselineModalOpen && (
+        <BaselineDiffModal
+          dict={dict}
+          hasActiveListFilter={
+            appSourceFilter !== "all" ||
+            Boolean(appsViewState.query.trim()) ||
+            appsViewState.filterMode !== "all"
+          }
+          onClose={() => setBaselineModalOpen(false)}
+          onNotify={notify}
         />
       )}
 

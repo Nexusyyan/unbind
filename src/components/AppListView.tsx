@@ -12,6 +12,7 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  GitCompareArrows,
   Hammer,
   KeyRound,
   Loader2,
@@ -74,6 +75,7 @@ interface AppListViewProps {
   onForceUninstall: (app?: InstalledApp) => void;
   onBatchUninstall: (apps: InstalledApp[], quiet: boolean) => void;
   onCleanBrokenEntries: (brokenApps: InstalledApp[]) => Promise<void>;
+  onOpenBaselineDiff: () => void;
   onExport: (format: ExportFormat, visibleApps: InstalledApp[]) => void;
   onCheckLocks: (app: InstalledApp) => void;
   onNotify: (kind: "info" | "success" | "warning" | "error", title: string, detail?: string) => void;
@@ -118,6 +120,7 @@ export function AppListView({
   onForceUninstall,
   onBatchUninstall,
   onCleanBrokenEntries,
+  onOpenBaselineDiff,
   onExport,
   onCheckLocks,
   onNotify,
@@ -626,6 +629,18 @@ export function AppListView({
                 strokeWidth={1.5}
               />
               <span>{batchMode ? dict.toolbar.exitBatch : dict.toolbar.batchMode}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenBaselineDiff}
+              className="ui-btn-ghost h-8 px-2.5"
+            >
+              <GitCompareArrows
+                className="h-[14px] w-[14px] text-[var(--text-tertiary)]"
+                strokeWidth={1.5}
+              />
+              <span>{dict.toolbar.baselineDiff}</span>
             </button>
 
             <div className="relative">

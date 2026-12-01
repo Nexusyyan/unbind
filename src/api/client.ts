@@ -6,6 +6,10 @@ import type {
   ActiveTrackSession,
   AppSettings,
   BackupEntry,
+  BaselineDiffReport,
+  BaselineFileInspection,
+  BaselineScanScope,
+  BaselineSummary,
   CleanupOptions,
   CleanupReport,
   CliAction,
@@ -20,6 +24,7 @@ import type {
   ExportFormat,
   InstallTrace,
   InstalledApp,
+  InventoryBaseline,
   LeftoverItem,
   LockingProcessInfo,
   OperationLogEntry,
@@ -40,6 +45,11 @@ import type {
   WingetCheckResult,
   WingetUpgradeResult,
 } from "../types";
+import {
+  FULL_BASELINE_SCOPE,
+  appToPreviewRecord,
+  computePreviewBaselineDiff,
+} from "../utils/baselineDiff";
 import {
   detectFallbackPlatform,
   MACOS_DEFAULT_CAPABILITIES,
@@ -97,6 +107,97 @@ const EMPTY_UPDATE_PROGRESS: UpdateProgressEvent = {
   error: null,
   staged: null,
 };
+
+function buildInitialPreviewBaselines(
+  platform: PlatformKind,
+  currentApps: InstalledApp[],
+): InventoryBaseline[] {
+  const isMac = platform === "macos";
+  const removedApp: InstalledApp = isMac
+    ? {
+        id: "mac:com.oldtools.LegacyArchive",
+        name: "Legacy Archive Utility",
+        publisher: "OldTools Ltd.",
+        version: "3.1.0",
+        installDate: "2025-06-15",
+        estimatedSizeKb: 12_288,
+        installLocation: "/Applications/Legacy Archive Utility.app",
+        uninstallString: "",
+        quietUninstallString: "",
+        displayIcon: "",
+        urlInfoAbout: "",
+        registryKey: "",
+        registryHive: "",
+        registryView: "",
+        productCode: "",
+        packageFullName: "",
+        packageFamilyName: "",
+        bundleId: "com.oldtools.LegacyArchive",
+        caskToken: "",
+        kind: "macApp",
+        scope: "machine",
+        arch: "universal",
+        isSystemComponent: false,
+        isWindowsUpdate: false,
+        isValidEntry: true,
+        hasUninstaller: true,
+        trackedTraceId: null,
+        packageManager: "none",
+        sizeMeasured: true,
+      }
+    : {
+        id: "hklm64:oldarchive",
+        name: "Legacy Archive Utility",
+        publisher: "OldTools Ltd.",
+        version: "3.1.0",
+        installDate: "2025-06-15",
+        estimatedSizeKb: 12_288,
+        installLocation: "C:\\Program Files\\LegacyArchive",
+        uninstallString: "\"C:\\Program Files\\LegacyArchive\\uninstall.exe\"",
+        quietUninstallString: "",
+        displayIcon: "",
+        urlInfoAbout: "",
+        registryKey:
+          "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LegacyArchive",
+        registryHive: "HKLM",
+        registryView: "64",
+        productCode: "",
+        packageFullName: "",
+        packageFamilyName: "",
+        bundleId: "",
+        caskToken: "",
+        kind: "win32",
+        scope: "machine",
+        arch: "x64",
+        isSystemComponent: false,
+        isWindowsUpdate: false,
+        isValidEntry: true,
+        hasUninstaller: true,
+        trackedTraceId: null,
+        packageManager: "none",
+        sizeMeasured: true,
+      };
+
+  const beforeApps = currentApps.slice(1).map((a, idx) => {
+    if (idx === 0) {
+      return { ...a, version: "1.0.0" };
+    }
+    return a;
+  });
+  beforeApps.push(removedApp);
+  const records = beforeApps.map(appToPreviewRecord);
+  return [
+    {
+      formatVersion: 1,
+      id: "preview-baseline-1",
+      label: "Pre-Upgrade Baseline",
+      createdAt: "2026-11-30T10:15:00Z",
+      scanScope: { ...FULL_BASELINE_SCOPE },
+      appCount: records.length,
+      apps: records,
+    },
+  ];
+}
 
 let previewUpdateCheck: UpdateCheckResult | null = null;
 let previewUpdateProgress: UpdateProgressEvent = { ...EMPTY_UPDATE_PROGRESS };
@@ -1260,6 +1361,7 @@ let previewStartupState: StartupItem[] = [];
 let previewBackupsState: BackupEntry[] = [];
 let previewLogsState: OperationLogEntry[] = [];
 let previewTracesState: InstallTrace[] = [];
+let previewBaselinesState: InventoryBaseline[] = [];
 let previewCleanedCacheIds = new Set<string>();
 
 function ensurePreviewState() {
@@ -1302,6 +1404,7 @@ function ensurePreviewState() {
   previewBackupsState = createInitialPreviewBackups(platform);
   previewLogsState = createInitialPreviewLogs(platform);
   previewTracesState = createInitialPreviewTraces(platform);
+  previewBaselinesState = buildInitialPreviewBaselines(platform, previewAppsState);
   previewCleanedCacheIds = new Set<string>();
 }
 
@@ -1729,6 +1832,194 @@ export const api = {
     apps?: InstalledApp[],
   ): Promise<number> {
     return invoke<number>("export_apps", { format, outputPath, apps });
+  },
+
+  async saveInventoryBaseline(
+    label?: string,
+    scanScope?: BaselineScanScope,
+    refreshScan = false,
+  ): Promise<BaselineSummary> {
+    if (!isTauriRuntime()) {
+      ensurePreviewState();
+      const scope = scanScope ?? { ...FULL_BASELINE_SCOPE };
+      const records = previewAppsState
+        .filter((a) => {
+          const kindOk =
+            a.kind === "win32"
+              ? scope.includeWin32
+              : a.kind === "msi"
+                ? scope.includeMsi
+                : a.kind === "macApp"
+                  ? (scope.includeMacApps ?? true)
+                  : scope.includeStoreApps;
+          if (!kindOk) return false;
+          if (a.isSystemComponent && !scope.includeSystemComponents) return false;
+          if (a.isWindowsUpdate && !scope.includeWindowsUpdates) return false;
+          return true;
+        })
+        .map(appToPreviewRecord);
+      const id = `preview-${Date.now()}`;
+      const baseline: InventoryBaseline = {
+        formatVersion: 1,
+        id,
+        label: label?.trim() || `Baseline ${new Date().toISOString().slice(0, 16).replace("T", " ")}`,
+        createdAt: new Date().toISOString(),
+        scanScope: scope,
+        appCount: records.length,
+        apps: records,
+      };
+      previewBaselinesState = [baseline, ...previewBaselinesState];
+      const baseDir =
+        getPreviewPlatform() === "macos"
+          ? "/Users/dev/Library/Application Support/Unbind/baselines"
+          : "C:\\Portable\\Unbind\\unbind-data\\baselines";
+      const sep = getPreviewPlatform() === "macos" ? "/" : "\\";
+      return {
+        id: baseline.id,
+        label: baseline.label,
+        createdAt: baseline.createdAt,
+        formatVersion: baseline.formatVersion,
+        scanScope: baseline.scanScope,
+        appCount: baseline.appCount,
+        path: `${baseDir}${sep}${id}.ubbaseline.json`,
+      };
+    }
+    return invoke<BaselineSummary>("save_inventory_baseline", {
+      label: label?.trim() || null,
+      scanScope: scanScope ?? null,
+      refreshScan,
+    });
+  },
+
+  async listInventoryBaselines(): Promise<BaselineSummary[]> {
+    if (!isTauriRuntime()) {
+      ensurePreviewState();
+      const baseDir =
+        getPreviewPlatform() === "macos"
+          ? "/Users/dev/Library/Application Support/Unbind/baselines"
+          : "C:\\Portable\\Unbind\\unbind-data\\baselines";
+      const sep = getPreviewPlatform() === "macos" ? "/" : "\\";
+      return previewBaselinesState.map((b) => ({
+        id: b.id,
+        label: b.label,
+        createdAt: b.createdAt,
+        formatVersion: b.formatVersion,
+        scanScope: b.scanScope,
+        appCount: b.appCount,
+        path: `${baseDir}${sep}${b.id}.ubbaseline.json`,
+      }));
+    }
+    return invoke<BaselineSummary[]>("list_inventory_baselines");
+  },
+
+  async deleteInventoryBaseline(baselineId: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      ensurePreviewState();
+      previewBaselinesState = previewBaselinesState.filter((b) => b.id !== baselineId);
+      return;
+    }
+    return invoke<void>("delete_inventory_baseline", { baselineId });
+  },
+
+  async exportInventoryBaseline(baselineId: string, outputPath: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>("export_inventory_baseline", { baselineId, outputPath });
+  },
+
+  async inspectBaselineFile(path: string): Promise<BaselineFileInspection> {
+    if (!isTauriRuntime()) {
+      ensurePreviewState();
+      if (
+        path === "__preview_legacy__" ||
+        path === "C:\\Exports\\installed-apps-2026-11-15.json"
+      ) {
+        return {
+          status: "legacyScopeRequired",
+          sourcePath: "C:\\Exports\\installed-apps-2026-11-15.json",
+          appCount: 2,
+          hasWin32: true,
+          hasMsi: false,
+          hasStoreApps: false,
+          hasSystemComponents: false,
+          hasWindowsUpdates: false,
+          suggestedScope: {
+            includeWin32: true,
+            includeMsi: false,
+            includeStoreApps: false,
+            includeSystemComponents: false,
+            includeWindowsUpdates: false,
+          },
+          warning:
+            "This file is a legacy software export without scan-scope metadata and may have been filtered when exported. Specify the matching scan scope before running a diff.",
+        };
+      }
+      const first = previewBaselinesState[0];
+      return {
+        status: "ready",
+        sourcePath: path,
+        baseline: first,
+      };
+    }
+    return invoke<BaselineFileInspection>("inspect_baseline_file", { path });
+  },
+
+  async diffInventoryBaseline(
+    baselineId: string,
+    refreshScan = true,
+  ): Promise<BaselineDiffReport> {
+    if (!isTauriRuntime()) {
+      ensurePreviewState();
+      const target = previewBaselinesState.find((b) => b.id === baselineId);
+      if (!target) {
+        throw new Error(`Baseline '${baselineId}' not found`);
+      }
+      return computePreviewBaselineDiff(target, previewAppsState, false, null);
+    }
+    return invoke<BaselineDiffReport>("diff_inventory_baseline", {
+      baselineId,
+      refreshScan,
+    });
+  },
+
+  async diffBaselineFile(
+    path: string,
+    legacyScopeOverride?: BaselineScanScope | null,
+    refreshScan = true,
+  ): Promise<BaselineDiffReport> {
+    if (!isTauriRuntime()) {
+      ensurePreviewState();
+      if (
+        path === "__preview_legacy__" ||
+        path === "C:\\Exports\\installed-apps-2026-11-15.json"
+      ) {
+        if (!legacyScopeOverride) {
+          throw new Error("LEGACY_SCOPE_REQUIRED: Specify scan scope before diffing legacy export.");
+        }
+        const legacyApps = previewAppsState.slice(0, 2).map(appToPreviewRecord);
+        const synthetic: InventoryBaseline = {
+          formatVersion: 0,
+          id: "legacy:preview",
+          label: "installed-apps-2026-11-15",
+          createdAt: "",
+          scanScope: legacyScopeOverride,
+          appCount: legacyApps.length,
+          apps: legacyApps,
+        };
+        return computePreviewBaselineDiff(
+          synthetic,
+          previewAppsState,
+          true,
+          "Compared against a legacy export using user-specified scope; items excluded when the legacy file was originally filtered may still appear as Added.",
+        );
+      }
+      const first = previewBaselinesState[0];
+      return computePreviewBaselineDiff(first, previewAppsState, false, null);
+    }
+    return invoke<BaselineDiffReport>("diff_baseline_file", {
+      path,
+      legacyScopeOverride: legacyScopeOverride ?? null,
+      refreshScan,
+    });
   },
 
   async getShellIntegrationStatus(): Promise<ShellIntegrationStatus> {

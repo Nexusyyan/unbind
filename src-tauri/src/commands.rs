@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
+use unbind_core::baseline::{
+    compute_baseline_diff, create_inventory_baseline, delete_baseline as core_delete_baseline,
+    export_baseline_to_file, inspect_baseline_file as core_inspect_baseline_file,
+    list_baselines as core_list_baselines, load_baseline_by_id, load_baseline_file_for_diff,
+    save_baseline as core_save_baseline,
+};
 use unbind_core::dev_cache::{
     clean_dev_caches as core_clean_dev_caches, scan_dev_caches as core_scan_dev_caches,
 };
@@ -29,7 +35,8 @@ use unbind_core::ipc::WorkerRequest;
 #[cfg(windows)]
 use unbind_core::models::{AppKind, InstallScope};
 use unbind_core::models::{
-    ActiveTrackSession, AppSettings, BackupEntry, CleanupOptions, CleanupReport, CoreError,
+    ActiveTrackSession, AppSettings, BackupEntry, BaselineDiffReport, BaselineFileInspection,
+    BaselineScanScope, BaselineSummary, CleanupOptions, CleanupReport, CoreError,
     DevCacheCleanOptions, DevCacheCleanReport, DevCacheCleanTarget, DevCacheScanResult,
     EtwCaptureResult, EtwSessionStats, ExportFormat, InstallTrace, InstalledApp, LeftoverItem,
     LockingProcessInfo, OperationLogEntry, PendingUpdateOutcome, PortableApp, RunningProcessInfo,
@@ -1469,4 +1476,124 @@ pub async fn clean_dev_caches(
         report.failed == 0,
     );
     Ok(report)
+}
+
+async fn load_full_inventory(
+    state: &State<'_, AppState>,
+    refresh_scan: bool,
+) -> Result<Vec<InstalledApp>, String> {
+    if !refresh_scan {
+        let cached = state
+            .apps_cache
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone();
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+    }
+    let storage = state.current_storage();
+    let traces_dir = storage.traces_dir();
+    let cache_file = storage.size_cache_file();
+    let apps = tauri::async_runtime::spawn_blocking(move || {
+        discover_all_apps_with_cache(&traces_dir, Some(&cache_file))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = state.apps_cache.lock() {
+        *guard = apps.clone();
+    }
+    Ok(apps)
+}
+
+#[tauri::command]
+pub async fn save_inventory_baseline(
+    state: State<'_, AppState>,
+    label: Option<String>,
+    scan_scope: Option<BaselineScanScope>,
+    refresh_scan: Option<bool>,
+) -> Result<BaselineSummary, String> {
+    let storage = state.current_storage();
+    let full_apps = load_full_inventory(&state, refresh_scan.unwrap_or(false)).await?;
+    let scope = scan_scope.unwrap_or_else(BaselineScanScope::full);
+    let baseline = create_inventory_baseline(&full_apps, label.as_deref(), scope);
+    let path = core_save_baseline(&baseline, &storage.baselines_dir()).map_err(|e| e.to_string())?;
+    let summary = BaselineSummary {
+        id: baseline.id.clone(),
+        label: baseline.label.clone(),
+        created_at: baseline.created_at.clone(),
+        format_version: baseline.format_version,
+        scan_scope: baseline.scan_scope.clone(),
+        app_count: baseline.app_count,
+        path: path.to_string_lossy().to_string(),
+    };
+    let _ = storage.append_log(
+        "baseline_save",
+        &summary.label,
+        &format!("Saved baseline with {} apps", summary.app_count),
+        true,
+    );
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn list_inventory_baselines(state: State<'_, AppState>) -> Vec<BaselineSummary> {
+    core_list_baselines(&state.current_storage().baselines_dir())
+}
+
+#[tauri::command]
+pub fn delete_inventory_baseline(
+    state: State<'_, AppState>,
+    baseline_id: String,
+) -> Result<(), String> {
+    core_delete_baseline(&state.current_storage().baselines_dir(), &baseline_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn export_inventory_baseline(
+    state: State<'_, AppState>,
+    baseline_id: String,
+    output_path: String,
+) -> Result<(), String> {
+    let baseline = load_baseline_by_id(&state.current_storage().baselines_dir(), &baseline_id)
+        .map_err(|e| e.to_string())?;
+    export_baseline_to_file(&baseline, Path::new(&output_path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn inspect_baseline_file(path: String) -> Result<BaselineFileInspection, String> {
+    core_inspect_baseline_file(Path::new(&path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn diff_inventory_baseline(
+    state: State<'_, AppState>,
+    baseline_id: String,
+    refresh_scan: Option<bool>,
+) -> Result<BaselineDiffReport, String> {
+    let storage = state.current_storage();
+    let baseline =
+        load_baseline_by_id(&storage.baselines_dir(), &baseline_id).map_err(|e| e.to_string())?;
+    let full_apps = load_full_inventory(&state, refresh_scan.unwrap_or(true)).await?;
+    Ok(compute_baseline_diff(&baseline, &full_apps, false, None))
+}
+
+#[tauri::command]
+pub async fn diff_baseline_file(
+    state: State<'_, AppState>,
+    path: String,
+    legacy_scope_override: Option<BaselineScanScope>,
+    refresh_scan: Option<bool>,
+) -> Result<BaselineDiffReport, String> {
+    let (baseline, used_override, warning) =
+        load_baseline_file_for_diff(Path::new(&path), legacy_scope_override)
+            .map_err(|e| e.to_string())?;
+    let full_apps = load_full_inventory(&state, refresh_scan.unwrap_or(true)).await?;
+    Ok(compute_baseline_diff(
+        &baseline,
+        &full_apps,
+        used_override,
+        warning,
+    ))
 }

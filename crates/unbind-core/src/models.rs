@@ -995,3 +995,197 @@ mod tests {
         assert_eq!(item_val["children"][0]["sizeBytes"], 1024);
     }
 }
+
+pub const BASELINE_FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaselineScanScope {
+    pub include_win32: bool,
+    pub include_msi: bool,
+    pub include_store_apps: bool,
+    #[serde(default = "default_true")]
+    pub include_mac_apps: bool,
+    pub include_system_components: bool,
+    pub include_windows_updates: bool,
+}
+
+impl BaselineScanScope {
+    pub fn full() -> Self {
+        Self {
+            include_win32: true,
+            include_msi: true,
+            include_store_apps: true,
+            include_mac_apps: true,
+            include_system_components: true,
+            include_windows_updates: true,
+        }
+    }
+
+    pub fn matches_app(&self, app: &InstalledApp) -> bool {
+        let kind_ok = match app.kind {
+            AppKind::Win32 => self.include_win32,
+            AppKind::Msi => self.include_msi,
+            AppKind::StoreApp => self.include_store_apps,
+            AppKind::MacApp => self.include_mac_apps,
+        };
+        if !kind_ok {
+            return false;
+        }
+        if app.is_system_component && !self.include_system_components {
+            return false;
+        }
+        if app.is_windows_update && !self.include_windows_updates {
+            return false;
+        }
+        true
+    }
+
+    pub fn matches_record(&self, rec: &BaselineAppRecord) -> bool {
+        let kind_ok = match rec.kind {
+            AppKind::Win32 => self.include_win32,
+            AppKind::Msi => self.include_msi,
+            AppKind::StoreApp => self.include_store_apps,
+            AppKind::MacApp => self.include_mac_apps,
+        };
+        if !kind_ok {
+            return false;
+        }
+        if rec.is_system_component && !self.include_system_components {
+            return false;
+        }
+        if rec.is_windows_update && !self.include_windows_updates {
+            return false;
+        }
+        true
+    }
+}
+
+impl Default for BaselineScanScope {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaselineAppRecord {
+    pub stable_key: String,
+    pub name: String,
+    pub publisher: String,
+    pub version: String,
+    pub kind: AppKind,
+    pub scope: InstallScope,
+    pub arch: Arch,
+    #[serde(default)]
+    pub install_date: String,
+    #[serde(default)]
+    pub estimated_size_kb: u64,
+    #[serde(default)]
+    pub install_location: String,
+    #[serde(default)]
+    pub registry_key: String,
+    #[serde(default)]
+    pub registry_hive: String,
+    #[serde(default)]
+    pub registry_view: String,
+    #[serde(default)]
+    pub product_code: String,
+    #[serde(default)]
+    pub package_family_name: String,
+    #[serde(default)]
+    pub package_full_name: String,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub is_system_component: bool,
+    #[serde(default)]
+    pub is_windows_update: bool,
+    #[serde(default)]
+    pub package_manager: PackageManagerKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryBaseline {
+    pub format_version: u32,
+    pub id: String,
+    pub label: String,
+    pub created_at: String,
+    pub scan_scope: BaselineScanScope,
+    pub app_count: usize,
+    pub apps: Vec<BaselineAppRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaselineSummary {
+    pub id: String,
+    pub label: String,
+    pub created_at: String,
+    pub format_version: u32,
+    pub scan_scope: BaselineScanScope,
+    pub app_count: usize,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VersionChangeDirection {
+    Upgraded,
+    Downgraded,
+    Changed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaselineVersionChange {
+    pub stable_key: String,
+    pub previous_version: String,
+    pub current_version: String,
+    pub direction: VersionChangeDirection,
+    pub before: BaselineAppRecord,
+    pub after: BaselineAppRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaselineDiffReport {
+    pub baseline_id: String,
+    pub baseline_label: String,
+    pub baseline_created_at: String,
+    pub baseline_format_version: u32,
+    pub compared_at: String,
+    pub effective_scope: BaselineScanScope,
+    pub baseline_scoped_count: usize,
+    pub current_scoped_count: usize,
+    pub added: Vec<BaselineAppRecord>,
+    pub removed: Vec<BaselineAppRecord>,
+    pub version_changed: Vec<BaselineVersionChange>,
+    pub unchanged: Vec<BaselineAppRecord>,
+    pub unchanged_count: usize,
+    #[serde(default)]
+    pub used_legacy_scope_override: bool,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum BaselineFileInspection {
+    Ready {
+        source_path: String,
+        baseline: InventoryBaseline,
+    },
+    LegacyScopeRequired {
+        source_path: String,
+        app_count: usize,
+        has_win32: bool,
+        has_msi: bool,
+        has_store_apps: bool,
+        has_system_components: bool,
+        has_windows_updates: bool,
+        suggested_scope: BaselineScanScope,
+        warning: String,
+    },
+}

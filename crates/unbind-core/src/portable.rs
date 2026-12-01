@@ -101,6 +101,7 @@ impl AppStorage {
 
     fn ensure_dirs(base: &Path) -> CoreResult<()> {
         fs::create_dir_all(base.join("backups"))?;
+        fs::create_dir_all(base.join("baselines"))?;
         fs::create_dir_all(base.join("traces"))?;
         fs::create_dir_all(base.join("logs"))?;
         Ok(())
@@ -108,6 +109,10 @@ impl AppStorage {
 
     pub fn backups_dir(&self) -> PathBuf {
         self.data_dir.join("backups")
+    }
+
+    pub fn baselines_dir(&self) -> PathBuf {
+        self.data_dir.join("baselines")
     }
 
     pub fn traces_dir(&self) -> PathBuf {

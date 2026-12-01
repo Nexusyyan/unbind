@@ -450,6 +450,106 @@ export interface InstallerExitedPayload {
 
 export type ExportFormat = "html" | "csv" | "json";
 
+export interface BaselineScanScope {
+  includeWin32: boolean;
+  includeMsi: boolean;
+  includeStoreApps: boolean;
+  includeMacApps?: boolean;
+  includeSystemComponents: boolean;
+  includeWindowsUpdates: boolean;
+}
+
+export interface BaselineAppRecord {
+  stableKey: string;
+  name: string;
+  publisher: string;
+  version: string;
+  kind: AppKind;
+  scope: InstallScope;
+  arch: Arch;
+  installDate: string;
+  estimatedSizeKb: number;
+  installLocation: string;
+  registryKey: string;
+  registryHive: string;
+  registryView: string;
+  productCode: string;
+  packageFamilyName: string;
+  packageFullName: string;
+  bundleId?: string;
+  isSystemComponent: boolean;
+  isWindowsUpdate: boolean;
+  packageManager?: PackageManagerKind;
+}
+
+export interface InventoryBaseline {
+  formatVersion: number;
+  id: string;
+  label: string;
+  createdAt: string;
+  scanScope: BaselineScanScope;
+  appCount: number;
+  apps: BaselineAppRecord[];
+}
+
+export interface BaselineSummary {
+  id: string;
+  label: string;
+  createdAt: string;
+  formatVersion: number;
+  scanScope: BaselineScanScope;
+  appCount: number;
+  path: string;
+}
+
+export type VersionChangeDirection = "upgraded" | "downgraded" | "changed";
+
+export interface BaselineVersionChange {
+  stableKey: string;
+  previousVersion: string;
+  currentVersion: string;
+  direction: VersionChangeDirection;
+  before: BaselineAppRecord;
+  after: BaselineAppRecord;
+}
+
+export interface BaselineDiffReport {
+  baselineId: string;
+  baselineLabel: string;
+  baselineCreatedAt: string;
+  baselineFormatVersion: number;
+  comparedAt: string;
+  effectiveScope: BaselineScanScope;
+  baselineScopedCount: number;
+  currentScopedCount: number;
+  added: BaselineAppRecord[];
+  removed: BaselineAppRecord[];
+  versionChanged: BaselineVersionChange[];
+  unchanged: BaselineAppRecord[];
+  unchangedCount: number;
+  usedLegacyScopeOverride?: boolean;
+  warning?: string | null;
+}
+
+export type BaselineFileInspection =
+  | {
+      status: "ready";
+      sourcePath: string;
+      baseline: InventoryBaseline;
+    }
+  | {
+      status: "legacyScopeRequired";
+      sourcePath: string;
+      appCount: number;
+      hasWin32: boolean;
+      hasMsi: boolean;
+      hasStoreApps: boolean;
+      hasSystemComponents: boolean;
+      hasWindowsUpdates: boolean;
+      suggestedScope: BaselineScanScope;
+      warning: string;
+    };
+
 export type NavTab =
   | "apps"
   | "devcache"

@@ -1,3 +1,4 @@
+pub mod baseline;
 pub mod dev_cache;
 pub mod discovery;
 pub mod etw_tracker;
