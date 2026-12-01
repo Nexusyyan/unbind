@@ -4,6 +4,19 @@ All notable changes to **Unbind** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-01
+
+### Added
+- **Installed Software Inventory Baseline Diff (`baseline.rs`, `BaselineDiffModal.tsx`)**:
+  - Save atomic versioned inventory snapshots (`formatVersion: 1`, explicit `scanScope`) under `baselines/` and export/load `.ubbaseline.json` files for read-only comparison against the full unfiltered system inventory.
+  - Stable identity keying partitioned by `(kind, scope, arch)` distinguishes same-name `x86`/`x64`, `User`/`Machine`, `Win32`/`MSI`/`StoreApp`/`MacApp` installs while tracking upgraded AppX packages via `PackageFamilyName` and macOS bundles via `bundleId`.
+  - Legacy JSON export guardrail detects missing `scanScope` metadata (`LEGACY_SCOPE_REQUIRED`) and prompts for explicit scope confirmation before diffing; active app-list filter notice reassures that hidden items are never misreported as removed.
+
+### Fixed
+- **Cleanup Safety (`safety.rs`, `uninstaller/mod.rs`, `UninstallWizardModal.tsx`)**: Never silently fall back to permanent or reboot deletion when Recycle Bin/Trash removal fails; preserve original files intact and require explicit user confirmation to permanently delete failed items. Detect depth-limit truncation (>24 levels) and subkey/value enumeration or open errors during `.reg` backup export, blocking deletion of incomplete registry trees.
+- **Uninstaller Outcome Classification (`uninstaller/mod.rs`, `uninstallOutcome.ts`, `BatchUninstallModal.tsx`)**: Classify native uninstaller exit codes and timeouts into canonical `Succeeded`, `RebootRequired`, `Cancelled`, `Failed`, and `StillRunning` outcomes across both single and batch wizards, skipping automatic leftover scans unless removal succeeded.
+- **Install Tracker Rollback Provenance & Persistence (`tracker.rs`, `etw_tracker.rs`, `InstallTrackerView.tsx`)**: Preserve per-item provenance (`etwProcessTree` vs `snapshotDiff`), only pre-selecting installer-attributed items; snapshot and losslessly restore modified pre-existing registry values instead of deleting them; retain pending traces in memory on disk write failure so users can retry saving without reinstalling.
+
 ## [0.6.0] - 2026-11-29
 
 ### Added

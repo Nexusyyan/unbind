@@ -4436,7 +4436,7 @@ dependencies = [
 
 [[package]]
 name = "unbind"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "libc",
@@ -4455,7 +4455,7 @@ dependencies = [
 
 [[package]]
 name = "unbind-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",

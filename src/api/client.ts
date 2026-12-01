@@ -76,24 +76,24 @@ function getPreviewUpdateMode(): string | null {
 function buildPreviewMockUpdate(platform: PlatformKind): UpdateCheckResult {
   const isMac = platform === "macos";
   return {
-    currentVersion: "0.6.0",
-    latestVersion: "0.6.1",
-    latestTag: "v0.6.1",
+    currentVersion: "0.6.1",
+    latestVersion: "0.6.2",
+    latestTag: "v0.6.2",
     hasUpdate: true,
-    releaseUrl: "https://github.com/Nexusyyan/unbind/releases/tag/v0.6.1",
-    publishedAt: "2026-11-28T08:00:00Z",
+    releaseUrl: "https://github.com/Nexusyyan/unbind/releases/tag/v0.6.2",
+    publishedAt: "2026-12-01T08:00:00Z",
     notesPreview: isMac
-      ? "### Highlights\n- Full native macOS parity with Bundle ID leftover scanner and Homebrew Cask updates\n- Cross-platform Developer Cache Scanner for Xcode, Cargo, npm, uv, HuggingFace, and workspace artifacts\n- Verified in-app atomic Unbind.app self-updater"
-      : "### Highlights\n- Cross-platform Developer Cache Scanner for Cargo, npm, pnpm, uv, JetBrains, and workspace artifacts\n- In-app verified self-updater with SHA-256 + PE integrity checks\n- Silent startup update check with subtle titlebar status pill",
+      ? "### Highlights\n- Installed Software Inventory Baseline Diff with stable identity matching and legacy export scope guardrails\n- Safer cleanup: keep original files intact when Recycle Bin/Trash fails and block incomplete registry tree deletions\n- Canonical uninstall outcome classification and rollback provenance preservation"
+      : "### Highlights\n- Installed Software Inventory Baseline Diff with stable identity matching and legacy export scope guardrails\n- Safer cleanup: keep original files intact when Recycle Bin fails and block incomplete registry tree deletions\n- Canonical uninstall outcome classification and rollback provenance preservation",
     exeAssetName: isMac
-      ? "unbind-v0.6.1-aarch64-macos.app.tar.gz"
-      : "unbind-v0.6.1-x86_64-windows.exe",
+      ? "unbind-v0.6.2-aarch64-macos.app.tar.gz"
+      : "unbind-v0.6.2-x86_64-windows.exe",
     exeAssetUrl: isMac
-      ? "https://github.com/Nexusyyan/unbind/releases/download/v0.6.1/unbind-v0.6.1-aarch64-macos.app.tar.gz"
-      : "https://github.com/Nexusyyan/unbind/releases/download/v0.6.1/unbind-v0.6.1-x86_64-windows.exe",
+      ? "https://github.com/Nexusyyan/unbind/releases/download/v0.6.2/unbind-v0.6.2-aarch64-macos.app.tar.gz"
+      : "https://github.com/Nexusyyan/unbind/releases/download/v0.6.2/unbind-v0.6.2-x86_64-windows.exe",
     exeAssetSize: isMac ? 9_840_640 : 7_340_032,
     checksumsUrl:
-      "https://github.com/Nexusyyan/unbind/releases/download/v0.6.1/SHA256SUMS.txt",
+      "https://github.com/Nexusyyan/unbind/releases/download/v0.6.2/SHA256SUMS.txt",
   };
 }
 
@@ -1430,7 +1430,7 @@ export const api = {
         capabilities: isMac
           ? MACOS_DEFAULT_CAPABILITIES
           : WINDOWS_DEFAULT_CAPABILITIES,
-        appVersion: "0.6.0",
+        appVersion: "0.6.1",
       };
     }
     return invoke<SystemStatus>("get_system_status");
@@ -1458,7 +1458,7 @@ export const api = {
       ensurePreviewState();
       const platform = getPreviewPlatform();
       return {
-        appVersion: "0.6.0",
+        appVersion: "0.6.1",
         isElevated: false,
         workerConnected: false,
         portableMode: Boolean(previewSettingsState?.portableMode),
@@ -2159,11 +2159,11 @@ export const api = {
               staged: {
                 version: target.latestVersion,
                 tag: target.latestTag ?? `v${target.latestVersion}`,
-                assetName: target.exeAssetName ?? "unbind-v0.6.1-x86_64-windows.exe",
+                assetName: target.exeAssetName ?? "unbind-v0.6.2-x86_64-windows.exe",
                 sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                 fileSize: total,
-                stagedExePath: "/tmp/unbind-updater/stage-0.6.1/Unbind.app",
-                stagingDir: "/tmp/unbind-updater/stage-0.6.1",
+                stagedExePath: "/tmp/unbind-updater/stage-0.6.2/Unbind.app",
+                stagingDir: "/tmp/unbind-updater/stage-0.6.2",
               },
             });
           }, 420);
