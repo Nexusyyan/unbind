@@ -10,6 +10,16 @@ on:
         description: 'Release tag (e.g. v0.6.0; defaults to v<version> from Cargo.toml)'
         required: false
         type: string
+      dry_run:
+        description: 'Run full checks, builds, and warm main sccache without publishing a GitHub Release'
+        required: false
+        type: boolean
+        default: false
+      skip_rust_checks:
+        description: 'Skip Rust clippy/test when ci.yml already verified this exact commit'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,6 +27,13 @@ permissions:
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   build-windows:
@@ -35,6 +52,32 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Speed up Windows runner (Defender exclusion and lld-link)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) {
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+            foreach ($p in @($env:GITHUB_WORKSPACE, $cargoHome)) {
+              try { Add-MpPreference -ExclusionPath $p } catch { Write-Host "Defender exclusion skipped for ${p}: $_" }
+            }
+            foreach ($proc in @('rustc.exe', 'cargo.exe', 'sccache.exe', 'lld-link.exe', 'link.exe')) {
+              try { Add-MpPreference -ExclusionProcess $proc } catch {}
+            }
+            Write-Host "Configured Windows Defender exclusions for Rust build."
+          }
+          $lldCandidates = @(
+            (Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            'C:\Program Files\LLVM\bin\lld-link.exe'
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $lld = $lldCandidates | Select-Object -First 1
+          if ($lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Enabled fast LLVM linker: $lld"
+          } else {
+            Write-Host "lld-link.exe not found; keeping default MSVC link.exe"
+          }
 
       - name: Resolve release tag
         id: meta
@@ -88,11 +131,18 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
-      - name: Cache Rust dependencies
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "unbind-win-release"
+          cache-targets: false
+          cache-bin: false
+          shared-key: "unbind-cargo-registry"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install frontend dependencies
@@ -134,13 +184,22 @@ jobs:
           $script | node -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run fast pre-release checks
-        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
-        # pnpm tauri build runs beforeBuildCommand ("pnpm build") automatically.
+      - name: Run frontend checks and build bundle
         run: |
           pnpm typecheck
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust verification (single-round release gate)
+        if: ${{ inputs.skip_rust_checks != true }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build single-file release executable
@@ -270,11 +329,18 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
-      - name: Cache Rust dependencies
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "unbind-macos-arm64"
+          cache-targets: false
+          cache-bin: false
+          shared-key: "unbind-cargo-registry"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install frontend dependencies
@@ -312,12 +378,17 @@ jobs:
           console.log("OK: all source files are pure 7-bit ASCII");
           EOF
 
-      - name: Run fast pre-release checks
-        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
-        # pnpm tauri build runs beforeBuildCommand ("pnpm build") automatically.
+      - name: Run frontend checks and build bundle
         run: |
           pnpm typecheck
           pnpm test
+          pnpm build
+
+      - name: Run Rust verification (single-round release gate)
+        if: ${{ inputs.skip_rust_checks != true }}
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Build macOS app bundle
         run: pnpm tauri build --bundles app
@@ -448,6 +519,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-windows, build-macos]
+    if: ${{ inputs.dry_run != true }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
