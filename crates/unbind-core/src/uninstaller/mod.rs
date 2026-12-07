@@ -7,7 +7,8 @@ use crate::discovery::appx::remove_appx_package;
 use crate::models::{
     CleanupItemResult, CleanupOptions, CleanupReport, CoreError, CoreResult, InstalledApp,
     LeftoverItem, LeftoverKind, RegistryBackupExportResult, RegistryBackupItemStatus,
-    RegistryCleanupAction, UninstallExecutionResult, UninstallOutcome,
+    RegistryCleanupAction, TrackedJobProcess, UninstallExecutionResult, UninstallOutcome,
+    UninstallSessionSnapshot, UninstallWaitPhase,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::models::AppKind;
@@ -21,6 +22,139 @@ use crate::safety::{
 use crate::unlocker::{find_locking_processes, terminate_processes};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use uuid::Uuid;
+
+pub const DEFAULT_UNINSTALL_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_BYSTANDER_SETTLE_MS: u64 = 2000;
+
+/// Known non-uninstaller Windows processes frequently spawned as post-uninstall side effects
+/// (e.g. feedback survey browsers, Explorer restarts, COM surrogates like `dllhost.exe`,
+/// console hosts, or crash/WER dialogs). After the root uninstaller exits, lingering solely
+/// on these processes should not block Unbind for up to 10 minutes.
+pub fn is_bystander_job_process_name(exe_name: &str) -> bool {
+    let base = exe_name
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    matches!(
+        base.as_str(),
+        // Post-uninstall feedback browsers & WebView2 runtimes
+        "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "iexplore.exe"
+            | "browser.exe"
+            | "360se.exe"
+            | "360chrome.exe"
+            | "360chromex.exe"
+            | "qqbrowser.exe"
+            | "sogouexplorer.exe"
+            | "quark.exe"
+            | "ucbrowser.exe"
+            | "2345explorer.exe"
+            | "liebao.exe"
+            | "waterfox.exe"
+            | "librewolf.exe"
+            | "zen.exe"
+            | "msedgewebview2.exe"
+            | "webview2.exe"
+            // Windows shell, COM surrogates, console hosts, and WER/crash handlers
+            | "dllhost.exe"
+            | "explorer.exe"
+            | "conhost.exe"
+            | "openconsole.exe"
+            | "runtimebroker.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "applicationframehost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "textinputhost.exe"
+            | "werfault.exe"
+            | "werfaultsecure.exe"
+            | "wermgr.exe"
+            | "smartscreen.exe"
+            | "openwith.exe"
+            | "backgroundtaskhost.exe"
+            | "taskmgr.exe"
+            | "sihost.exe"
+            | "ctfmon.exe"
+            | "fontdrvhost.exe"
+            | "audiodg.exe"
+            | "crashpad_handler.exe"
+            | "crashreporter.exe"
+            | "sendrpt.exe"
+            | "bugreport.exe"
+            | "feedbackhub.exe"
+    )
+}
+
+#[cfg(any(windows, test))]
+fn extract_command_exe_basename(command_line: &str) -> String {
+    let trimmed = command_line.trim();
+    if trimmed.is_empty() {
+        return "uninstaller.exe".to_string();
+    }
+    let token = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(trimmed)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    };
+    let base = token.rsplit(['\\', '/']).next().unwrap_or(token).trim();
+    if base.is_empty() {
+        "uninstaller.exe".to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn partition_job_processes(
+    procs: Vec<TrackedJobProcess>,
+) -> (Vec<TrackedJobProcess>, Vec<TrackedJobProcess>) {
+    let mut primary = Vec::new();
+    let mut bystanders = Vec::new();
+    for proc_info in procs {
+        if proc_info.is_bystander {
+            bystanders.push(proc_info);
+        } else {
+            primary.push(proc_info);
+        }
+    }
+    (primary, bystanders)
+}
+
+#[cfg(any(windows, test))]
+fn format_bystander_completion_result(
+    exit_code: Option<i32>,
+    command_line: Option<&str>,
+    bystanders: &[TrackedJobProcess],
+) -> UninstallExecutionResult {
+    let mut res = build_uninstall_execution_result(true, exit_code, false, false, command_line, None);
+    if !bystanders.is_empty() {
+        let mut names: Vec<String> = bystanders.iter().map(|p| p.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        res.message = format!(
+            "{}; detached lingering bystander process(es): {}",
+            res.message,
+            names.join(", ")
+        );
+    }
+    res
+}
 
 fn is_inno_setup_command(command_line: Option<&str>) -> bool {
     let Some(cmd) = command_line else {
@@ -132,6 +266,29 @@ pub fn build_uninstall_execution_result(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn resolve_native_uninstall_command(app: &InstalledApp, quiet: bool) -> CoreResult<String> {
+    let raw_cmd = if quiet && !app.quiet_uninstall_string.trim().is_empty() {
+        app.quiet_uninstall_string.trim().to_string()
+    } else if !app.uninstall_string.trim().is_empty() {
+        app.uninstall_string.trim().to_string()
+    } else if !app.product_code.is_empty() {
+        if quiet {
+            format!("msiexec.exe /X{} /qn /norestart", app.product_code)
+        } else {
+            format!("msiexec.exe /X{}", app.product_code)
+        }
+    } else {
+        return Err(CoreError::InvalidInput(format!(
+            "No uninstall command found for '{}'. Use Force Removal instead.",
+            app.name
+        )));
+    };
+
+    // Normalize MSI `/I{GUID}` uninstall strings to `/X{GUID}` so it directly uninstalls rather than repair.
+    Ok(normalize_msi_uninstall_command(&raw_cmd, quiet))
+}
+
 /// Run an application's native uninstaller (Win32/MSI/Store on Windows, Homebrew Cask / review flow on macOS).
 #[cfg(not(target_os = "macos"))]
 pub fn run_native_uninstaller(
@@ -155,26 +312,8 @@ pub fn run_native_uninstaller(
         ));
     }
 
-    let raw_cmd = if quiet && !app.quiet_uninstall_string.trim().is_empty() {
-        app.quiet_uninstall_string.trim().to_string()
-    } else if !app.uninstall_string.trim().is_empty() {
-        app.uninstall_string.trim().to_string()
-    } else if !app.product_code.is_empty() {
-        if quiet {
-            format!("msiexec.exe /X{} /qn /norestart", app.product_code)
-        } else {
-            format!("msiexec.exe /X{}", app.product_code)
-        }
-    } else {
-        return Err(CoreError::InvalidInput(format!(
-            "No uninstall command found for '{}'. Use Force Removal instead.",
-            app.name
-        )));
-    };
-
-    // Normalize MSI `/I{GUID}` uninstall strings to `/X{GUID}` so it directly uninstalls rather than repair.
-    let cmd = normalize_msi_uninstall_command(&raw_cmd, quiet);
-    run_command_with_job_tree_wait(&cmd, 600)
+    let cmd = resolve_native_uninstall_command(app, quiet)?;
+    run_command_with_job_tree_wait(&cmd, DEFAULT_UNINSTALL_TIMEOUT_SECS)
 }
 
 #[cfg(target_os = "macos")]
@@ -302,25 +441,61 @@ fn normalize_msi_uninstall_command(cmd: &str, quiet: bool) -> String {
     cmd.to_string()
 }
 
-/// Launch a command line via Win32 `CreateProcessW`, attach it to an anonymous Job Object so that
-/// spawned child uninstallers (e.g. Inno Setup / NSIS temp helpers) are tracked as a group,
-/// and wait until all processes in the job have terminated.
 #[cfg(windows)]
-pub fn run_command_with_job_tree_wait(
-    command_line: &str,
-    timeout_secs: u64,
-) -> CoreResult<UninstallExecutionResult> {
+struct OwnedWinHandle(isize);
+
+#[cfg(windows)]
+impl OwnedWinHandle {
+    fn new(handle: windows::Win32::Foundation::HANDLE) -> Self {
+        Self(handle.0 as isize)
+    }
+
+    fn as_handle(&self) -> windows::Win32::Foundation::HANDLE {
+        windows::Win32::Foundation::HANDLE(self.0 as *mut std::ffi::c_void)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 != -1 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.as_handle());
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
+struct LaunchedJobProcess {
+    expanded_cmd: String,
+    root_pid: u32,
+    root_name: String,
+    process_handle: OwnedWinHandle,
+    job_handle: Option<OwnedWinHandle>,
+    job_attached: bool,
+}
+
+#[cfg(windows)]
+struct JobWaitProgress {
+    phase: UninstallWaitPhase,
+    elapsed_secs: u64,
+    root_exited: bool,
+    root_exit_code: Option<i32>,
+    active_processes: Vec<TrackedJobProcess>,
+    ignored_bystanders: Vec<TrackedJobProcess>,
+}
+
+#[cfg(windows)]
+fn launch_process_in_job(command_line: &str) -> CoreResult<LaunchedJobProcess> {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
-    use std::time::{Duration, Instant};
     use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW,
-    };
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
     use windows::Win32::System::Threading::{
-        CreateProcessW, GetExitCodeProcess, ResumeThread, WaitForSingleObject,
-        CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
+        CreateProcessW, ResumeThread, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
     };
 
     let expanded = crate::discovery::win32::expand_env_vars(command_line);
@@ -364,7 +539,8 @@ pub fn run_command_with_job_tree_wait(
             )));
         }
 
-        // Attach to anonymous Job Object (best effort; if already in non-nestable job, still wait on root process).
+        // Attach to anonymous Job Object (without KILL_ON_JOB_CLOSE so detaching never kills
+        // lingering browsers or shell processes).
         let job: Option<HANDLE> = CreateJobObjectW(None, PCWSTR::null()).ok();
         let job_attached = if let Some(j) = job {
             AssignProcessToJobObject(j, pi.hProcess).is_ok()
@@ -372,74 +548,362 @@ pub fn run_command_with_job_tree_wait(
             false
         };
 
+        let root_name = resolve_process_exe_name(pi.dwProcessId)
+            .unwrap_or_else(|| extract_command_exe_basename(&expanded));
+
         let _ = ResumeThread(pi.hThread);
         let _ = CloseHandle(pi.hThread);
 
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        let mut timed_out = false;
+        Ok(LaunchedJobProcess {
+            expanded_cmd: expanded,
+            root_pid: pi.dwProcessId,
+            root_name,
+            process_handle: OwnedWinHandle::new(pi.hProcess),
+            job_handle: job.map(OwnedWinHandle::new),
+            job_attached,
+        })
+    }
+}
 
-        // Wait for root uninstaller process to exit.
+#[cfg(windows)]
+fn wait_launched_job_process<F>(
+    launched: LaunchedJobProcess,
+    timeout_secs: u64,
+    bystander_settle_ms: u64,
+    detach_flag: Option<Arc<AtomicBool>>,
+    mut on_update: F,
+) -> (UninstallExecutionResult, bool)
+where
+    F: FnMut(JobWaitProgress),
+{
+    use std::time::Duration;
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    let LaunchedJobProcess {
+        expanded_cmd,
+        root_pid,
+        root_name,
+        process_handle,
+        job_handle,
+        job_attached,
+    } = launched;
+
+    let started_at = Instant::now();
+    let deadline = started_at + Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let mut detached = false;
+    let mut root_exited = false;
+    let mut exit_code: Option<i32> = None;
+
+    let root_fallback = TrackedJobProcess {
+        pid: root_pid,
+        name: root_name,
+        is_bystander: false,
+    };
+
+    unsafe {
+        // Phase 1: wait for root uninstaller process to exit.
         loop {
+            if detach_flag
+                .as_ref()
+                .map(|f| f.load(Ordering::SeqCst))
+                .unwrap_or(false)
+            {
+                detached = true;
+                break;
+            }
+
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 timed_out = true;
                 break;
             }
-            let slice_ms = rem.as_millis().min(500) as u32;
-            if WaitForSingleObject(pi.hProcess, slice_ms) == WAIT_OBJECT_0 {
+
+            let mut active = if job_attached {
+                if let Some(ref j) = job_handle {
+                    let (mut prim, _bys) = partition_job_processes(query_job_processes(j.as_handle()));
+                    if !prim.iter().any(|p| p.pid == root_pid) {
+                        prim.insert(0, root_fallback.clone());
+                    }
+                    prim
+                } else {
+                    vec![root_fallback.clone()]
+                }
+            } else {
+                vec![root_fallback.clone()]
+            };
+            active.truncate(8);
+
+            on_update(JobWaitProgress {
+                phase: UninstallWaitPhase::RunningRoot,
+                elapsed_secs: started_at.elapsed().as_secs(),
+                root_exited: false,
+                root_exit_code: None,
+                active_processes: active,
+                ignored_bystanders: Vec::new(),
+            });
+
+            let slice_ms = rem.as_millis().min(250) as u32;
+            if WaitForSingleObject(process_handle.as_handle(), slice_ms) == WAIT_OBJECT_0 {
+                let mut exit_code_raw: u32 = 0;
+                if GetExitCodeProcess(process_handle.as_handle(), &mut exit_code_raw).is_ok() {
+                    exit_code = Some(exit_code_raw as i32);
+                }
+                root_exited = true;
                 break;
             }
         }
+    }
+    drop(process_handle);
 
-        let mut exit_code_raw: u32 = 0;
-        let exit_code = if !timed_out && GetExitCodeProcess(pi.hProcess, &mut exit_code_raw).is_ok()
-        {
-            Some(exit_code_raw as i32)
-        } else {
-            None
-        };
-        let _ = CloseHandle(pi.hProcess);
+    let mut still_running = timed_out || detached;
+    let mut detached_bystanders: Vec<TrackedJobProcess> = Vec::new();
 
-        let mut still_running = timed_out;
-        if job_attached && !timed_out {
-            if let Some(j) = job {
-                // Brief grace period to let child spawn register.
-                std::thread::sleep(Duration::from_millis(350));
-                loop {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        still_running = true;
-                        break;
-                    }
-                    let active_count = query_job_process_count(j);
-                    if active_count == 0 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
+    // Phase 2: monitor spawned child uninstallers (NSIS/Inno temp helpers) inside the Job Object,
+    // while automatically detaching if only non-uninstaller bystanders (e.g. dllhost.exe, survey
+    // browsers, Explorer) linger after the root uninstaller exits.
+    if job_attached && !timed_out && !detached {
+        if let Some(ref j) = job_handle {
+            on_update(JobWaitProgress {
+                phase: UninstallWaitPhase::WaitingChildren,
+                elapsed_secs: started_at.elapsed().as_secs(),
+                root_exited,
+                root_exit_code: exit_code,
+                active_processes: Vec::new(),
+                ignored_bystanders: Vec::new(),
+            });
+
+            // Brief grace period (350ms) in 50ms slices so newly spawned child uninstallers register.
+            for _ in 0..7 {
+                if detach_flag
+                    .as_ref()
+                    .map(|f| f.load(Ordering::SeqCst))
+                    .unwrap_or(false)
+                {
+                    detached = true;
+                    still_running = true;
+                    break;
                 }
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    still_running = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+
+            let mut bystander_only_since: Option<Instant> = None;
+
+            while !detached && !timed_out {
+                if detach_flag
+                    .as_ref()
+                    .map(|f| f.load(Ordering::SeqCst))
+                    .unwrap_or(false)
+                {
+                    detached = true;
+                    still_running = true;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    still_running = true;
+                    break;
+                }
+
+                let procs = unsafe { query_job_processes(j.as_handle()) };
+                let (primary, bystanders) = partition_job_processes(procs);
+
+                on_update(JobWaitProgress {
+                    phase: UninstallWaitPhase::WaitingChildren,
+                    elapsed_secs: started_at.elapsed().as_secs(),
+                    root_exited,
+                    root_exit_code: exit_code,
+                    active_processes: primary.clone(),
+                    ignored_bystanders: bystanders.clone(),
+                });
+
+                if primary.is_empty() && bystanders.is_empty() {
+                    still_running = false;
+                    break;
+                }
+
+                if primary.is_empty() && !bystanders.is_empty() {
+                    let since = *bystander_only_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= std::time::Duration::from_millis(bystander_settle_ms) {
+                        detached_bystanders = bystanders;
+                        still_running = false;
+                        break;
+                    }
+                } else {
+                    bystander_only_since = None;
+                }
+
+                std::thread::sleep(std::time::Duration::from_millis(250));
             }
         }
+    }
 
-        if let Some(j) = job {
-            let _ = CloseHandle(j);
-        }
+    drop(job_handle);
 
-        Ok(build_uninstall_execution_result(
+    let result = if detached {
+        build_uninstall_execution_result(
+            true,
+            exit_code,
+            false,
+            true,
+            Some(&expanded_cmd),
+            Some("Stopped waiting for uninstaller process tree at user request".to_string()),
+        )
+    } else if !detached_bystanders.is_empty() && !timed_out {
+        format_bystander_completion_result(exit_code, Some(&expanded_cmd), &detached_bystanders)
+    } else {
+        build_uninstall_execution_result(
             true,
             exit_code,
             timed_out,
             still_running,
-            Some(&expanded),
+            Some(&expanded_cmd),
             None,
-        ))
+        )
+    };
+
+    (result, detached)
+}
+
+/// Launch a command line via Win32 `CreateProcessW`, attach it to an anonymous Job Object so that
+/// spawned child uninstallers (e.g. Inno Setup / NSIS temp helpers) are tracked as a group,
+/// and wait until primary uninstaller processes terminate (auto-detaching lingering bystanders).
+#[cfg(windows)]
+pub fn run_command_with_job_tree_wait(
+    command_line: &str,
+    timeout_secs: u64,
+) -> CoreResult<UninstallExecutionResult> {
+    let launched = launch_process_in_job(command_line)?;
+    let (res, _detached) = wait_launched_job_process(
+        launched,
+        timeout_secs,
+        DEFAULT_BYSTANDER_SETTLE_MS,
+        None,
+        |_| {},
+    );
+    Ok(res)
+}
+
+#[cfg(windows)]
+unsafe fn resolve_process_exe_name(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 1024];
+    let mut size = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_FORMAT(0),
+        PWSTR(buf.as_mut_ptr()),
+        &mut size,
+    )
+    .is_ok();
+    let _ = CloseHandle(handle);
+
+    if !ok || size == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..size as usize]);
+    let base = full
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&full)
+        .trim()
+        .to_string();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base)
     }
 }
 
 #[cfg(windows)]
-unsafe fn query_job_process_count(job: windows::Win32::Foundation::HANDLE) -> u32 {
+unsafe fn inspect_job_pid(pid: u32) -> Option<TrackedJobProcess> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+
+    if pid <= 4 {
+        return None;
+    }
+
+    // Prefer opening with SYNCHRONIZE so we can skip already-terminated zombie process handles.
+    if let Ok(handle) = OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+        false,
+        pid,
+    ) {
+        let already_exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        if already_exited {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let name = if QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok()
+            && size > 0
+        {
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            full.rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&full)
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let _ = CloseHandle(handle);
+        let display_name = if name.is_empty() {
+            format!("pid-{}", pid)
+        } else {
+            name
+        };
+        let is_bystander = is_bystander_job_process_name(&display_name);
+        return Some(TrackedJobProcess {
+            pid,
+            name: display_name,
+            is_bystander,
+        });
+    }
+
+    // Fallback for protected/PPL processes where SYNCHRONIZE is denied: keep as active non-bystander
+    // unless its resolved executable basename is a known bystander.
+    let display_name = resolve_process_exe_name(pid).unwrap_or_else(|| format!("pid-{}", pid));
+    let is_bystander = is_bystander_job_process_name(&display_name);
+    Some(TrackedJobProcess {
+        pid,
+        name: display_name,
+        is_bystander,
+    })
+}
+
+#[cfg(windows)]
+unsafe fn query_job_processes(job: windows::Win32::Foundation::HANDLE) -> Vec<TrackedJobProcess> {
+    use windows::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
     use windows::Win32::System::JobObjects::{
         JobObjectBasicProcessIdList, QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     };
+
     let mut buf = [0u64; 512];
     let mut ret_len = 0u32;
     let res = QueryInformationJobObject(
@@ -449,12 +913,27 @@ unsafe fn query_job_process_count(job: windows::Win32::Foundation::HANDLE) -> u3
         std::mem::size_of_val(&buf) as u32,
         Some(&mut ret_len),
     );
-    if res.is_ok() {
-        let list = &*(buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST);
-        list.NumberOfProcessIdsInList
-    } else {
-        0
+    let ok = res.is_ok() || GetLastError() == ERROR_MORE_DATA;
+    if !ok {
+        return Vec::new();
     }
+
+    let list_ptr = buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST;
+    let count = (*list_ptr).NumberOfProcessIdsInList as usize;
+    let pids_offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    let max_slots =
+        std::mem::size_of_val(&buf).saturating_sub(pids_offset) / std::mem::size_of::<usize>();
+    let n = count.min(max_slots);
+    let pids_ptr = (buf.as_ptr() as *const u8).add(pids_offset) as *const usize;
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let pid = *pids_ptr.add(i) as u32;
+        if let Some(info) = inspect_job_pid(pid) {
+            out.push(info);
+        }
+    }
+    out
 }
 
 #[cfg(not(windows))]
@@ -470,6 +949,278 @@ pub fn run_command_with_job_tree_wait(
         Some(command_line),
         Some("Mock exited".to_string()),
     ))
+}
+
+struct ManagedUninstallSession {
+    detach_flag: Arc<AtomicBool>,
+    state: Mutex<UninstallSessionSnapshot>,
+    started_at: Instant,
+}
+
+/// Manages non-blocking native uninstall tracking sessions so both local and elevated-worker
+/// invocations return immediately after launch, stream live tracked process info via polling,
+/// and support instant user-initiated detachment without blocking IPC pipes or killing processes.
+#[derive(Default)]
+pub struct UninstallSessionManager {
+    sessions: Mutex<HashMap<String, Arc<ManagedUninstallSession>>>,
+}
+
+impl UninstallSessionManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert_session(&self, session_id: String, session: Arc<ManagedUninstallSession>) {
+        if let Ok(mut guard) = self.sessions.lock() {
+            if guard.len() >= 32 {
+                let finished_ids: Vec<String> = guard
+                    .iter()
+                    .filter(|(_, s)| {
+                        s.state
+                            .lock()
+                            .map(|st| st.phase == UninstallWaitPhase::Finished)
+                            .unwrap_or(false)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in finished_ids {
+                    guard.remove(&id);
+                    if guard.len() < 24 {
+                        break;
+                    }
+                }
+            }
+            guard.insert(session_id, session);
+        }
+    }
+
+    /// Launch a native uninstaller and monitor its process tree asynchronously in the background.
+    /// Launch-time errors (`InvalidInput`, `SafetyBlocked`, `ElevationRequired`, `WinApi`) are
+    /// returned synchronously so the host can fall back to elevation immediately.
+    pub fn start_session(
+        &self,
+        app: &InstalledApp,
+        quiet: bool,
+    ) -> CoreResult<UninstallSessionSnapshot> {
+        #[cfg(windows)]
+        {
+            if app.kind == AppKind::StoreApp {
+                if app.package_full_name.is_empty() {
+                    return Err(CoreError::InvalidInput(
+                        "Missing Store package_full_name".to_string(),
+                    ));
+                }
+                let session_id = Uuid::new_v4().to_string();
+                let initial = UninstallSessionSnapshot {
+                    session_id: session_id.clone(),
+                    phase: UninstallWaitPhase::RunningRoot,
+                    elapsed_secs: 0,
+                    root_pid: None,
+                    root_exited: false,
+                    root_exit_code: None,
+                    active_processes: Vec::new(),
+                    ignored_bystanders: Vec::new(),
+                    detached: false,
+                    result: None,
+                    error: None,
+                };
+                let managed = Arc::new(ManagedUninstallSession {
+                    detach_flag: Arc::new(AtomicBool::new(false)),
+                    state: Mutex::new(initial.clone()),
+                    started_at: Instant::now(),
+                });
+                self.insert_session(session_id, Arc::clone(&managed));
+
+                let pkg_name = app.package_full_name.clone();
+                let app_name = app.name.clone();
+                std::thread::spawn(move || {
+                    let outcome = remove_appx_package(&pkg_name);
+                    if let Ok(mut st) = managed.state.lock() {
+                        st.elapsed_secs = managed.started_at.elapsed().as_secs();
+                        st.phase = UninstallWaitPhase::Finished;
+                        st.root_exited = true;
+                        if !st.detached {
+                            match outcome {
+                                Ok(()) => {
+                                    st.root_exit_code = Some(0);
+                                    st.result = Some(build_uninstall_execution_result(
+                                        true,
+                                        Some(0),
+                                        false,
+                                        false,
+                                        None,
+                                        Some(format!("Removed Store package {}", app_name)),
+                                    ));
+                                }
+                                Err(e) => {
+                                    st.error = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                });
+                return Ok(initial);
+            }
+
+            let cmd = resolve_native_uninstall_command(app, quiet)?;
+            self.start_command_session(
+                &cmd,
+                DEFAULT_UNINSTALL_TIMEOUT_SECS,
+                DEFAULT_BYSTANDER_SETTLE_MS,
+            )
+        }
+
+        #[cfg(not(windows))]
+        {
+            // On macOS / non-Windows, run native uninstaller (e.g. Homebrew Cask or app review prep).
+            let res = run_native_uninstaller(app, quiet)?;
+            let session_id = Uuid::new_v4().to_string();
+            let snapshot = UninstallSessionSnapshot {
+                session_id: session_id.clone(),
+                phase: UninstallWaitPhase::Finished,
+                elapsed_secs: 0,
+                root_pid: None,
+                root_exited: true,
+                root_exit_code: res.exit_code,
+                active_processes: Vec::new(),
+                ignored_bystanders: Vec::new(),
+                detached: false,
+                result: Some(res),
+                error: None,
+            };
+            let managed = Arc::new(ManagedUninstallSession {
+                detach_flag: Arc::new(AtomicBool::new(false)),
+                state: Mutex::new(snapshot.clone()),
+                started_at: Instant::now(),
+            });
+            self.insert_session(session_id, managed);
+            Ok(snapshot)
+        }
+    }
+
+    /// Launch an arbitrary Windows command line in a tracked Job Object session with custom
+    /// timeout and bystander settle settings (used internally and in integration tests).
+    #[cfg(windows)]
+    pub fn start_command_session(
+        &self,
+        command_line: &str,
+        timeout_secs: u64,
+        bystander_settle_ms: u64,
+    ) -> CoreResult<UninstallSessionSnapshot> {
+        let launched = launch_process_in_job(command_line)?;
+        let session_id = Uuid::new_v4().to_string();
+        let initial_proc = TrackedJobProcess {
+            pid: launched.root_pid,
+            name: launched.root_name.clone(),
+            is_bystander: false,
+        };
+        let initial = UninstallSessionSnapshot {
+            session_id: session_id.clone(),
+            phase: UninstallWaitPhase::RunningRoot,
+            elapsed_secs: 0,
+            root_pid: Some(launched.root_pid),
+            root_exited: false,
+            root_exit_code: None,
+            active_processes: vec![initial_proc],
+            ignored_bystanders: Vec::new(),
+            detached: false,
+            result: None,
+            error: None,
+        };
+        let detach_flag = Arc::new(AtomicBool::new(false));
+        let managed = Arc::new(ManagedUninstallSession {
+            detach_flag: Arc::clone(&detach_flag),
+            state: Mutex::new(initial.clone()),
+            started_at: Instant::now(),
+        });
+        self.insert_session(session_id, Arc::clone(&managed));
+
+        let worker_managed = Arc::clone(&managed);
+        std::thread::spawn(move || {
+            let (result, was_detached) = wait_launched_job_process(
+                launched,
+                timeout_secs,
+                bystander_settle_ms,
+                Some(detach_flag),
+                |progress| {
+                    if let Ok(mut st) = worker_managed.state.lock() {
+                        if st.detached {
+                            return;
+                        }
+                        st.phase = progress.phase;
+                        st.elapsed_secs = progress.elapsed_secs;
+                        st.root_exited = progress.root_exited;
+                        st.root_exit_code = progress.root_exit_code;
+                        st.active_processes = progress.active_processes;
+                        st.ignored_bystanders = progress.ignored_bystanders;
+                    }
+                },
+            );
+
+            if let Ok(mut st) = worker_managed.state.lock() {
+                st.elapsed_secs = worker_managed.started_at.elapsed().as_secs();
+                st.phase = UninstallWaitPhase::Finished;
+                if was_detached || st.detached {
+                    st.detached = true;
+                    if st.result.is_none() {
+                        st.result = Some(result);
+                    }
+                } else {
+                    st.root_exited = true;
+                    st.root_exit_code = result.exit_code;
+                    st.active_processes.clear();
+                    st.result = Some(result);
+                }
+            }
+        });
+
+        Ok(initial)
+    }
+
+    pub fn poll_session(&self, session_id: &str) -> Option<UninstallSessionSnapshot> {
+        let managed = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.get(session_id).cloned())?;
+        let mut st = managed.state.lock().ok()?;
+        if st.phase != UninstallWaitPhase::Finished {
+            st.elapsed_secs = managed.started_at.elapsed().as_secs();
+        }
+        Some(st.clone())
+    }
+
+    pub fn detach_session(&self, session_id: &str) -> Option<UninstallSessionSnapshot> {
+        let managed = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.get(session_id).cloned())?;
+        managed.detach_flag.store(true, Ordering::SeqCst);
+        let mut st = managed.state.lock().ok()?;
+        st.elapsed_secs = managed.started_at.elapsed().as_secs();
+        if st.phase != UninstallWaitPhase::Finished {
+            st.detached = true;
+            st.phase = UninstallWaitPhase::Finished;
+            st.result = Some(build_uninstall_execution_result(
+                true,
+                st.root_exit_code,
+                false,
+                true,
+                None,
+                Some("Stopped waiting for uninstaller process tree at user request".to_string()),
+            ));
+        }
+        Some(st.clone())
+    }
+
+    pub fn detach_all(&self) {
+        if let Ok(guard) = self.sessions.lock() {
+            for managed in guard.values() {
+                managed.detach_flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 /// Safely execute cleanup of user-selected leftover items with optional `.reg` backup,
@@ -1060,6 +1811,167 @@ mod tests {
         assert!(timed_out.timed_out);
         assert_eq!(timed_out.outcome, UninstallOutcome::StillRunning);
         assert!(!timed_out.can_scan_leftovers);
+    }
+
+    #[test]
+    fn test_bystander_job_process_classification_and_completion_message() {
+        for bystander in [
+            "dllhost.exe",
+            "C:\\Windows\\System32\\dllhost.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "explorer.exe",
+            "conhost.exe",
+            "WerFault.exe",
+            "360se.exe",
+            "QQBrowser.exe",
+            "crashpad_handler.exe",
+        ] {
+            assert!(
+                is_bystander_job_process_name(bystander),
+                "expected bystander: {}",
+                bystander
+            );
+        }
+
+        for primary in [
+            "uninst.exe",
+            "unins000.exe",
+            "Au_.exe",
+            "_iu14D2N.tmp",
+            "msiexec.exe",
+            "setup.exe",
+            "cmd.exe",
+            "powershell.exe",
+            "rundll32.exe",
+            "pid-1234",
+            "",
+        ] {
+            assert!(
+                !is_bystander_job_process_name(primary),
+                "expected primary uninstaller process: {}",
+                primary
+            );
+        }
+
+        assert_eq!(
+            extract_command_exe_basename("\"C:\\Program Files\\Huorong\\Sysdiag\\uninst.exe\" /S"),
+            "uninst.exe"
+        );
+        assert_eq!(
+            extract_command_exe_basename("msiexec.exe /X{11111111-2222-3333-4444-555555555555}"),
+            "msiexec.exe"
+        );
+
+        let bystanders = vec![
+            TrackedJobProcess {
+                pid: 2001,
+                name: "dllhost.exe".to_string(),
+                is_bystander: true,
+            },
+            TrackedJobProcess {
+                pid: 2002,
+                name: "chrome.exe".to_string(),
+                is_bystander: true,
+            },
+        ];
+
+        let ok = format_bystander_completion_result(Some(0), None, &bystanders);
+        assert_eq!(ok.outcome, UninstallOutcome::Succeeded);
+        assert!(ok.can_scan_leftovers);
+        assert!(ok.message.contains("chrome.exe, dllhost.exe"));
+
+        let reboot = format_bystander_completion_result(Some(3010), None, &bystanders);
+        assert_eq!(reboot.outcome, UninstallOutcome::RebootRequired);
+        assert!(reboot.can_scan_leftovers);
+
+        // Safety invariant: lingering bystanders must NEVER flip a cancel or failure into success.
+        let cancelled = format_bystander_completion_result(Some(1602), None, &bystanders);
+        assert_eq!(cancelled.outcome, UninstallOutcome::Cancelled);
+        assert!(!cancelled.can_scan_leftovers);
+
+        let failed = format_bystander_completion_result(Some(1603), None, &bystanders);
+        assert_eq!(failed.outcome, UninstallOutcome::Failed);
+        assert!(!failed.can_scan_leftovers);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_uninstall_session_manager_lifecycle_children_and_instant_detach() {
+        use std::time::{Duration, Instant};
+
+        let mgr = UninstallSessionManager::new();
+
+        // 1. Fast zero-exit session completes cleanly without detaching.
+        let fast = mgr
+            .start_command_session("cmd.exe /C exit 0", 10, 200)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut final_fast = fast.clone();
+        while final_fast.phase != UninstallWaitPhase::Finished && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            final_fast = mgr.poll_session(&fast.session_id).unwrap();
+        }
+        assert_eq!(final_fast.phase, UninstallWaitPhase::Finished);
+        assert!(!final_fast.detached);
+        let fast_res = final_fast.result.expect("expected result for fast session");
+        assert_eq!(fast_res.outcome, UninstallOutcome::Succeeded);
+        assert!(fast_res.can_scan_leftovers);
+
+        // 2. Long-running root session returns immediately and detaches in < 1s.
+        let t0 = Instant::now();
+        let long = mgr
+            .start_command_session("cmd.exe /C ping -n 10 127.0.0.1 >nul", 60, 200)
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "start_command_session must be non-blocking"
+        );
+        assert!(long.root_pid.is_some());
+        assert_eq!(long.phase, UninstallWaitPhase::RunningRoot);
+
+        let t_detach = Instant::now();
+        let detached = mgr.detach_session(&long.session_id).unwrap();
+        assert!(
+            t_detach.elapsed() < Duration::from_secs(1),
+            "detach_session must return immediately"
+        );
+        assert_eq!(detached.phase, UninstallWaitPhase::Finished);
+        assert!(detached.detached);
+        assert!(!detached.result.unwrap().can_scan_leftovers);
+
+        // 3. Root exits immediately after spawning a child process -> WaitingChildren tracks real child PID
+        // and supports clean detach without blocking.
+        let child_sess = mgr
+            .start_command_session(
+                "cmd.exe /C start /B \"\" ping -n 6 127.0.0.1 >nul",
+                30,
+                200,
+            )
+            .unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(4);
+        let mut observed_child = false;
+        while Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            let snap = mgr.poll_session(&child_sess.session_id).unwrap();
+            if snap.phase == UninstallWaitPhase::WaitingChildren && !snap.active_processes.is_empty()
+            {
+                assert!(snap.root_exited);
+                assert_eq!(snap.root_exit_code, Some(0));
+                observed_child = true;
+                break;
+            }
+            if snap.phase == UninstallWaitPhase::Finished {
+                break;
+            }
+        }
+        assert!(
+            observed_child,
+            "expected WaitingChildren state with active child process in Job Object"
+        );
+        let child_detached = mgr.detach_session(&child_sess.session_id).unwrap();
+        assert_eq!(child_detached.phase, UninstallWaitPhase::Finished);
+        assert!(child_detached.detached);
     }
 
     #[cfg(windows)]

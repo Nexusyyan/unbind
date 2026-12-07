@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Database,
   FileText,
@@ -33,6 +34,8 @@ import type {
   LockingProcessInfo,
   RunningProcessInfo,
   SystemStatus,
+  UninstallExecutionResult,
+  UninstallSessionSnapshot,
 } from "../types";
 import { formatBytes } from "../utils/format";
 import { formatLeftoverReason } from "../utils/leftoverReason";
@@ -90,8 +93,17 @@ export function UninstallWizardModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [outcomeNotice, setOutcomeNotice] = useState<UninstallOutcomeNotice | null>(null);
   const [vendorMsg, setVendorMsg] = useState<string>("");
+  const [uninstallSession, setUninstallSession] = useState<UninstallSessionSnapshot | null>(null);
+  const [localElapsedSecs, setLocalElapsedSecs] = useState(0);
+  const [detaching, setDetaching] = useState(false);
   const [runningProcs, setRunningProcs] = useState<RunningProcessInfo[]>([]);
   const [closingRunning, setClosingRunning] = useState(false);
+
+  const waitRunIdRef = useRef(0);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const elapsedTimerRef = useRef<number | null>(null);
+  const waitStartedAtRef = useRef(0);
 
   const [leftovers, setLeftovers] = useState<LeftoverItem[]>(preloadedLeftovers ?? []);
   const [leftoverQuery, setLeftoverQuery] = useState("");
@@ -175,25 +187,170 @@ export function UninstallWizardModal({
     }
   };
 
+  const stopWaitPolling = () => {
+    waitRunIdRef.current += 1;
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (elapsedTimerRef.current !== null) {
+      window.clearInterval(elapsedTimerRef.current);
+      elapsedTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      stopWaitPolling();
+      const sid = activeSessionIdRef.current;
+      activeSessionIdRef.current = null;
+      if (sid) {
+        void api.detachUninstallSession(sid).catch(() => {});
+      }
+    };
+  }, []);
+
+  const handleUninstallResult = async (res: UninstallExecutionResult) => {
+    setVendorMsg(res.message);
+    setOutcomeNotice(formatUninstallOutcomeNotice(res, dict));
+    if (!shouldScanLeftoversAfterUninstall(res)) {
+      setStage("prepare");
+      return;
+    }
+    setDidModify(true);
+    onStatusRefresh();
+    await runScan();
+  };
+
   const handleStartUninstall = async () => {
+    stopWaitPolling();
+    const runId = waitRunIdRef.current;
+    activeSessionIdRef.current = null;
+    waitStartedAtRef.current = Date.now();
     setStage("uninstalling");
     setErrorMsg(null);
     setOutcomeNotice(null);
+    setUninstallSession(null);
+    setLocalElapsedSecs(0);
+    setDetaching(false);
+
     try {
-      const res = await api.runUninstall(app, quiet);
-      setVendorMsg(res.message);
-      setOutcomeNotice(formatUninstallOutcomeNotice(res, dict));
-      if (!shouldScanLeftoversAfterUninstall(res)) {
+      const snap = await api.startUninstallSession(app, quiet);
+      if (waitRunIdRef.current !== runId) {
+        if (snap.phase !== "finished") {
+          void api.detachUninstallSession(snap.sessionId).catch(() => {});
+        }
+        return;
+      }
+
+      setUninstallSession(snap);
+
+      if (snap.phase === "finished") {
+        if (snap.error) {
+          setErrorMsg(snap.error);
+          setStage("prepare");
+          return;
+        }
+        if (snap.result) {
+          await handleUninstallResult(snap.result);
+          return;
+        }
         setStage("prepare");
         return;
       }
-      setDidModify(true);
-      onStatusRefresh();
-      await runScan();
+
+      activeSessionIdRef.current = snap.sessionId;
+      elapsedTimerRef.current = window.setInterval(() => {
+        if (waitRunIdRef.current !== runId) return;
+        setLocalElapsedSecs(Math.floor((Date.now() - waitStartedAtRef.current) / 1000));
+      }, 1000);
+
+      const pollOnce = async () => {
+        if (waitRunIdRef.current !== runId) return;
+        try {
+          const next = await api.pollUninstallSession(snap.sessionId);
+          if (waitRunIdRef.current !== runId) return;
+          setUninstallSession(next);
+          if (next.phase === "finished") {
+            stopWaitPolling();
+            activeSessionIdRef.current = null;
+            if (next.error) {
+              setErrorMsg(next.error);
+              setStage("prepare");
+              return;
+            }
+            if (next.result) {
+              await handleUninstallResult(next.result);
+              return;
+            }
+            setStage("prepare");
+            return;
+          }
+          pollTimerRef.current = window.setTimeout(() => {
+            void pollOnce();
+          }, 500);
+        } catch (err) {
+          if (waitRunIdRef.current !== runId) return;
+          stopWaitPolling();
+          activeSessionIdRef.current = null;
+          setErrorMsg(String(err));
+          setStage("prepare");
+        }
+      };
+
+      pollTimerRef.current = window.setTimeout(() => {
+        void pollOnce();
+      }, 500);
     } catch (err) {
+      if (waitRunIdRef.current !== runId) return;
+      stopWaitPolling();
+      activeSessionIdRef.current = null;
       setErrorMsg(String(err));
       setStage("prepare");
     }
+  };
+
+  const handleStopWaiting = async () => {
+    const sid = activeSessionIdRef.current;
+    stopWaitPolling();
+    activeSessionIdRef.current = null;
+    setDetaching(true);
+    try {
+      if (sid) {
+        await api.detachUninstallSession(sid);
+      }
+    } catch {
+      // Best effort detach; always return user to prepare stage cleanly.
+    } finally {
+      setDetaching(false);
+      setUninstallSession(null);
+      setOutcomeNotice({
+        tone: "warning",
+        title: dict.wizard.outcomeDetachedTitle,
+        detail: dict.wizard.outcomeDetachedDesc,
+      });
+      setStage("prepare");
+    }
+  };
+
+  const handleProceedToScanAfterWait = async () => {
+    const sid = activeSessionIdRef.current;
+    stopWaitPolling();
+    activeSessionIdRef.current = null;
+    setDetaching(true);
+    try {
+      if (sid) {
+        await api.detachUninstallSession(sid);
+      }
+    } catch {
+      // Best effort detach; proceed straight to leftover scan as requested.
+    } finally {
+      setDetaching(false);
+      setUninstallSession(null);
+    }
+    setDidModify(true);
+    onStatusRefresh();
+    await runScan();
   };
 
   const handleCheckLocks = async () => {
@@ -377,6 +534,31 @@ export function UninstallWizardModal({
     }
   };
 
+  const displayElapsedSecs = Math.max(localElapsedSecs, uninstallSession?.elapsedSecs ?? 0);
+  const activeWaitProcs = uninstallSession?.activeProcesses ?? [];
+  const ignoredBystanders = uninstallSession?.ignoredBystanders ?? [];
+  const uniqueBystanderNames = useMemo(() => {
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const proc of ignoredBystanders) {
+      if (!seen.has(proc.name)) {
+        seen.add(proc.name);
+        names.push(proc.name);
+      }
+    }
+    return names;
+  }, [ignoredBystanders]);
+  const showManualProceed =
+    stage === "uninstalling" &&
+    (displayElapsedSecs >= 5 || uninstallSession?.phase === "waitingChildren");
+  const showStuckHint =
+    stage === "uninstalling" &&
+    !isMac &&
+    (displayElapsedSecs >= 12 ||
+      (uninstallSession?.phase === "waitingChildren" &&
+        activeWaitProcs.length > 0 &&
+        displayElapsedSecs >= 5));
+
   const stepIndex =
     stage === "prepare"
       ? 0
@@ -405,7 +587,11 @@ export function UninstallWizardModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--backdrop-scrim)] p-4 backdrop-blur-[2px]">
-      <div className="ui-modal flex max-h-[86vh] w-full max-w-[780px] flex-col overflow-hidden">
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="ui-modal flex max-h-[86vh] w-full max-w-[780px] flex-col overflow-hidden"
+      >
         <div className="flex items-start justify-between border-b border-[var(--border-hairline)] px-6 py-4">
           <div>
             <h2 className="text-[15px] font-medium text-[var(--text-primary)]">
@@ -572,7 +758,7 @@ export function UninstallWizardModal({
           )}
 
           {stage === "uninstalling" && (
-            <div className="flex flex-col items-center justify-center py-12 text-center">
+            <div className="flex flex-col items-center justify-center py-10 text-center">
               <Loader2
                 className="h-8 w-8 animate-spin text-[var(--text-tertiary)]"
                 strokeWidth={1.5}
@@ -581,8 +767,59 @@ export function UninstallWizardModal({
                 {isMac ? dict.wizard.runningVendorMac : dict.wizard.runningVendor}
               </div>
               <p className="mt-1.5 max-w-md text-[12.5px] text-[var(--text-secondary)]">
-                {isMac ? dict.wizard.waitingTreeMac : dict.wizard.waitingTree}
+                {isMac
+                  ? dict.wizard.waitingTreeMac
+                  : uninstallSession?.phase === "waitingChildren"
+                    ? dict.wizard.waitingChildren
+                    : dict.wizard.waitingTree}
               </p>
+
+              {uninstallSession && (
+                <div className="mt-4 flex flex-col items-center gap-2.5">
+                  <div className="num-tabular inline-flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)]">
+                    <Clock className="h-3 w-3 text-[var(--text-tertiary)]" strokeWidth={1.5} />
+                    <span>
+                      {dict.wizard.waitingElapsed} {formatElapsedDuration(displayElapsedSecs)}
+                    </span>
+                  </div>
+
+                  {!isMac && activeWaitProcs.length > 0 && (
+                    <div className="flex max-w-lg flex-wrap items-center justify-center gap-1.5">
+                      <span className="text-[11px] text-[var(--text-tertiary)]">
+                        {dict.wizard.waitingTrackedProcs}:
+                      </span>
+                      {activeWaitProcs.slice(0, 4).map((proc) => (
+                        <span
+                          key={proc.pid}
+                          className="num-tabular rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
+                        >
+                          {proc.name} (PID {proc.pid})
+                        </span>
+                      ))}
+                      {activeWaitProcs.length > 4 && (
+                        <span className="num-tabular text-[11px] text-[var(--text-tertiary)]">
+                          +{activeWaitProcs.length - 4}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {!isMac && activeWaitProcs.length === 0 && uniqueBystanderNames.length > 0 && (
+                    <p className="max-w-md text-[11.5px] text-[var(--text-secondary)]">
+                      {dict.wizard.waitingBystanderDetach.replace(
+                        "{names}",
+                        uniqueBystanderNames.join(", "),
+                      )}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {showStuckHint && (
+                <div className="mt-5 max-w-lg rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 text-left text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                  {dict.wizard.waitingStuckHint}
+                </div>
+              )}
             </div>
           )}
 
@@ -1090,8 +1327,28 @@ export function UninstallWizardModal({
                 {dict.wizard.skipToScan}
               </button>
             )}
+            {stage === "uninstalling" && (
+              <button
+                type="button"
+                disabled={detaching}
+                onClick={() => void handleStopWaiting()}
+                className="ui-btn-ghost h-8 text-[12px]"
+              >
+                {detaching ? dict.wizard.detachingWait : dict.wizard.stopWaiting}
+              </button>
+            )}
           </div>
           <div className="flex items-center gap-2">
+            {stage === "uninstalling" && showManualProceed && (
+              <button
+                type="button"
+                disabled={detaching}
+                onClick={() => void handleProceedToScanAfterWait()}
+                className="ui-btn-secondary h-8 text-[12px]"
+              >
+                {dict.wizard.proceedToScan}
+              </button>
+            )}
             {stage === "prepare" && (
               <>
                 <button
@@ -1163,6 +1420,15 @@ export function UninstallWizardModal({
       )}
     </div>
   );
+}
+
+function formatElapsedDuration(totalSecs: number): string {
+  const clamped = Math.max(0, Math.floor(totalSecs));
+  const hours = Math.floor(clamped / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  const secs = clamped % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hours > 0 ? `${hours}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
 function GroupCheckbox({

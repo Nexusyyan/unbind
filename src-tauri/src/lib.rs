@@ -203,6 +203,9 @@ pub fn run(initial_cli_action: Option<CliAction>) {
             commands::get_app_icons,
             commands::elevate_session,
             commands::run_uninstall,
+            commands::start_uninstall_session,
+            commands::poll_uninstall_session,
+            commands::detach_uninstall_session,
             commands::scan_app_leftovers,
             commands::scan_force_target,
             commands::clean_leftovers,
@@ -266,7 +269,9 @@ pub fn run(initial_cli_action: Option<CliAction>) {
     app.run(|app_handle, event| match event {
         RunEvent::Exit => {
             unbind_core::ipc::worker_etw_manager().stop_all_sessions();
+            unbind_core::ipc::worker_uninstall_manager().detach_all();
             if let Some(state) = app_handle.try_state::<AppState>() {
+                state.uninstall_sessions.detach_all();
                 state.elevation.shutdown();
             }
         }

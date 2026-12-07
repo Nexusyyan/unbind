@@ -154,6 +154,28 @@ export interface UninstallExecutionResult {
   message: string;
 }
 
+export type UninstallWaitPhase = "runningRoot" | "waitingChildren" | "finished";
+
+export interface TrackedJobProcess {
+  pid: number;
+  name: string;
+  isBystander: boolean;
+}
+
+export interface UninstallSessionSnapshot {
+  sessionId: string;
+  phase: UninstallWaitPhase;
+  elapsedSecs: number;
+  rootPid: number | null;
+  rootExited: boolean;
+  rootExitCode: number | null;
+  activeProcesses: TrackedJobProcess[];
+  ignoredBystanders: TrackedJobProcess[];
+  detached: boolean;
+  result: UninstallExecutionResult | null;
+  error?: string | null;
+}
+
 export interface LockingProcessInfo {
   pid: number;
   name: string;

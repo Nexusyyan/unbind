@@ -8,7 +8,7 @@ use crate::safety::{
     create_system_restore_point, delete_fs_item, normalize_fs_path, restore_registry_backup,
 };
 use crate::startup::{delete_startup_item, set_startup_enabled};
-use crate::uninstaller::{execute_cleanup, run_native_uninstaller};
+use crate::uninstaller::{execute_cleanup, run_native_uninstaller, UninstallSessionManager};
 use crate::unlocker::{find_locking_processes, terminate_processes};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -17,9 +17,14 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 static WORKER_ETW_MANAGER: OnceLock<EtwTrackerManager> = OnceLock::new();
+static WORKER_UNINSTALL_MANAGER: OnceLock<UninstallSessionManager> = OnceLock::new();
 
 pub fn worker_etw_manager() -> &'static EtwTrackerManager {
     WORKER_ETW_MANAGER.get_or_init(EtwTrackerManager::new)
+}
+
+pub fn worker_uninstall_manager() -> &'static UninstallSessionManager {
+    WORKER_UNINSTALL_MANAGER.get_or_init(UninstallSessionManager::new)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +38,16 @@ pub enum WorkerRequest {
     UninstallApp {
         app: Box<InstalledApp>,
         quiet: bool,
+    },
+    StartUninstallSession {
+        app: Box<InstalledApp>,
+        quiet: bool,
+    },
+    PollUninstallSession {
+        session_id: String,
+    },
+    DetachUninstallSession {
+        session_id: String,
     },
     CleanLeftovers {
         app_name: String,
@@ -121,11 +136,32 @@ pub fn dispatch_worker_request(req: WorkerRequest) -> WorkerResponse {
         WorkerRequest::Auth { .. } | WorkerRequest::Ping => Ok(serde_json::json!({ "pong": true })),
         WorkerRequest::Shutdown => {
             worker_etw_manager().stop_all_sessions();
+            worker_uninstall_manager().detach_all();
             Ok(serde_json::json!({ "bye": true }))
         }
         WorkerRequest::UninstallApp { app, quiet } => {
             let res = run_native_uninstaller(&app, quiet)?;
             Ok(serde_json::to_value(res)?)
+        }
+        WorkerRequest::StartUninstallSession { app, quiet } => {
+            let snap = worker_uninstall_manager().start_session(&app, quiet)?;
+            Ok(serde_json::to_value(snap)?)
+        }
+        WorkerRequest::PollUninstallSession { session_id } => {
+            let snap = worker_uninstall_manager()
+                .poll_session(&session_id)
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("Uninstall session '{}' not found", session_id))
+                })?;
+            Ok(serde_json::to_value(snap)?)
+        }
+        WorkerRequest::DetachUninstallSession { session_id } => {
+            let snap = worker_uninstall_manager()
+                .detach_session(&session_id)
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("Uninstall session '{}' not found", session_id))
+                })?;
+            Ok(serde_json::to_value(snap)?)
         }
         WorkerRequest::CleanLeftovers {
             app_name,
@@ -271,8 +307,9 @@ pub fn run_elevated_worker(pipe_name: &str, token: &str, parent_pid: u32) -> Cor
     if parent_pid > 4 {
         std::thread::spawn(move || {
             watch_parent_exit(parent_pid);
-            // Always clean up any active ETW sessions before terminating the worker.
+            // Always clean up any active ETW or uninstall tracking sessions before terminating the worker.
             worker_etw_manager().stop_all_sessions();
+            worker_uninstall_manager().detach_all();
             std::process::exit(0);
         });
     }
@@ -329,6 +366,7 @@ pub fn run_elevated_worker(pipe_name: &str, token: &str, parent_pid: u32) -> Cor
     }
 
     worker_etw_manager().stop_all_sessions();
+    worker_uninstall_manager().detach_all();
     Ok(())
 }
 
@@ -458,6 +496,16 @@ mod tests {
 
         let resp = dispatch_worker_request(WorkerRequest::Ping);
         assert!(matches!(resp, WorkerResponse::Ok(_)));
+
+        let missing_poll = dispatch_worker_request(WorkerRequest::PollUninstallSession {
+            session_id: "non-existent-session".to_string(),
+        });
+        assert!(matches!(missing_poll, WorkerResponse::Err(_)));
+
+        let missing_detach = dispatch_worker_request(WorkerRequest::DetachUninstallSession {
+            session_id: "non-existent-session".to_string(),
+        });
+        assert!(matches!(missing_detach, WorkerResponse::Err(_)));
     }
 
     #[test]

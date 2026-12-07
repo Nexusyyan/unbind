@@ -41,8 +41,8 @@ use unbind_core::models::{
     EtwCaptureResult, EtwSessionStats, ExportFormat, InstallTrace, InstalledApp, LeftoverItem,
     LockingProcessInfo, OperationLogEntry, PendingUpdateOutcome, PortableApp, RunningProcessInfo,
     ShellIntegrationStatus, ShortcutLocation, StartupItem, SystemStatus, TrackMode,
-    UninstallExecutionResult, UpdateCheckResult, UpdateProgressEvent, UpdateStage,
-    UpdateStateSnapshot, WingetCheckResult, WingetUpgradeResult,
+    UninstallExecutionResult, UninstallSessionSnapshot, UninstallWaitPhase, UpdateCheckResult,
+    UpdateProgressEvent, UpdateStage, UpdateStateSnapshot, WingetCheckResult, WingetUpgradeResult,
 };
 use unbind_core::portable::AppStorage;
 use unbind_core::portable_apps::{
@@ -67,7 +67,7 @@ use unbind_core::tracker::{
     load_trace_by_id, trace_to_leftover_items, TrackerManager,
 };
 use unbind_core::uninstaller::leftover::{build_force_target_from_path, scan_leftovers};
-use unbind_core::uninstaller::{execute_cleanup, run_native_uninstaller};
+use unbind_core::uninstaller::{execute_cleanup, run_native_uninstaller, UninstallSessionManager};
 use unbind_core::unlocker::{
     find_locking_processes, find_running_processes_in_dir, terminate_processes,
 };
@@ -81,13 +81,22 @@ use unbind_core::winget::{
 };
 use uuid::Uuid;
 
+pub struct UninstallSessionMeta {
+    pub app_name: String,
+    pub quiet: bool,
+    pub is_elevated: bool,
+    pub logged: bool,
+}
+
 pub struct AppState {
     pub storage: Mutex<AppStorage>,
     pub apps_cache: Arc<Mutex<Vec<InstalledApp>>>,
     pub portable_cache: Arc<Mutex<Vec<PortableApp>>>,
     pub icon_cache: IconCache,
     pub tracker: TrackerManager,
-    pub elevation: ElevationBridge,
+    pub elevation: Arc<ElevationBridge>,
+    pub uninstall_sessions: Arc<UninstallSessionManager>,
+    pub uninstall_session_meta: Arc<Mutex<HashMap<String, UninstallSessionMeta>>>,
     pub size_scan_gen: Arc<AtomicU64>,
     pub dev_cache_cancel: Arc<AtomicBool>,
     pub pending_cli_action: Mutex<Option<CliAction>>,
@@ -103,7 +112,9 @@ impl AppState {
             portable_cache: Arc::new(Mutex::new(Vec::new())),
             icon_cache: IconCache::new(),
             tracker: TrackerManager::new(),
-            elevation: ElevationBridge::new(),
+            elevation: Arc::new(ElevationBridge::new()),
+            uninstall_sessions: Arc::new(UninstallSessionManager::new()),
+            uninstall_session_meta: Arc::new(Mutex::new(HashMap::new())),
             size_scan_gen: Arc::new(AtomicU64::new(0)),
             dev_cache_cancel: Arc::new(AtomicBool::new(false)),
             pending_cli_action: Mutex::new(initial_cli_action),
@@ -393,6 +404,51 @@ pub async fn elevate_session(
     Ok(true)
 }
 
+fn uninstall_requires_elevation(app: &InstalledApp) -> bool {
+    #[cfg(windows)]
+    {
+        app.kind != AppKind::StoreApp
+            && (app.scope == InstallScope::Machine || app.registry_hive.eq_ignore_ascii_case("HKLM"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        false
+    }
+}
+
+fn record_uninstall_session_log(
+    storage: &AppStorage,
+    meta_map: &Arc<Mutex<HashMap<String, UninstallSessionMeta>>>,
+    snapshot: &UninstallSessionSnapshot,
+) {
+    if snapshot.phase != UninstallWaitPhase::Finished {
+        return;
+    }
+    let entry_to_log = meta_map.lock().ok().and_then(|mut guard| {
+        let meta = guard.get_mut(&snapshot.session_id)?;
+        if meta.logged {
+            return None;
+        }
+        meta.logged = true;
+        Some((meta.app_name.clone(), meta.quiet))
+    });
+
+    if let Some((app_name, quiet)) = entry_to_log {
+        let action = if quiet { "quiet_uninstall" } else { "uninstall" };
+        if let Some(ref res) = snapshot.result {
+            let summary = if snapshot.detached {
+                format!("[Detached] {}", res.message)
+            } else {
+                format!("[{:?}] {}", res.outcome, res.message)
+            };
+            let _ = storage.append_log(action, &app_name, &summary, res.is_success());
+        } else if let Some(ref err) = snapshot.error {
+            let _ = storage.append_log(action, &app_name, err, false);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn run_uninstall(
     state: State<'_, AppState>,
@@ -400,47 +456,199 @@ pub async fn run_uninstall(
     quiet: bool,
 ) -> Result<UninstallExecutionResult, String> {
     let storage = state.current_storage();
-    #[cfg(windows)]
-    let needs_elev = app.kind != AppKind::StoreApp
-        && (app.scope == InstallScope::Machine || app.registry_hive.eq_ignore_ascii_case("HKLM"));
-    #[cfg(not(windows))]
-    let needs_elev = false;
+    let elevation = Arc::clone(&state.elevation);
+    let needs_elev = uninstall_requires_elevation(&app);
+    let app_name = app.name.clone();
 
-    let res = if needs_elev && !is_process_elevated() {
-        let val = state
-            .elevation
-            .execute(WorkerRequest::UninstallApp {
-                app: Box::new(app.clone()),
-                quiet,
-            })
-            .map_err(|e| e.to_string())?;
-        serde_json::from_value::<UninstallExecutionResult>(val).map_err(|e| e.to_string())?
-    } else {
-        match run_native_uninstaller(&app, quiet) {
-            Ok(r) => r,
-            Err(CoreError::ElevationRequired(_)) => {
-                let val = state
-                    .elevation
-                    .execute(WorkerRequest::UninstallApp {
-                        app: Box::new(app.clone()),
-                        quiet,
-                    })
-                    .map_err(|e| e.to_string())?;
-                serde_json::from_value::<UninstallExecutionResult>(val)
-                    .map_err(|e| e.to_string())?
+    let res = tauri::async_runtime::spawn_blocking(move || -> Result<UninstallExecutionResult, String> {
+        if needs_elev && !is_process_elevated() {
+            let val = elevation
+                .execute(WorkerRequest::UninstallApp {
+                    app: Box::new(app),
+                    quiet,
+                })
+                .map_err(|e| e.to_string())?;
+            serde_json::from_value::<UninstallExecutionResult>(val).map_err(|e| e.to_string())
+        } else {
+            match run_native_uninstaller(&app, quiet) {
+                Ok(r) => Ok(r),
+                Err(CoreError::ElevationRequired(_)) => {
+                    let val = elevation
+                        .execute(WorkerRequest::UninstallApp {
+                            app: Box::new(app),
+                            quiet,
+                        })
+                        .map_err(|e| e.to_string())?;
+                    serde_json::from_value::<UninstallExecutionResult>(val)
+                        .map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.to_string()),
             }
-            Err(e) => return Err(e.to_string()),
         }
-    };
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     let log_summary = format!("[{:?}] {}", res.outcome, res.message);
     let _ = storage.append_log(
         if quiet { "quiet_uninstall" } else { "uninstall" },
-        &app.name,
+        &app_name,
         &log_summary,
         res.is_success(),
     );
     Ok(res)
+}
+
+#[tauri::command]
+pub async fn start_uninstall_session(
+    state: State<'_, AppState>,
+    app: InstalledApp,
+    quiet: bool,
+) -> Result<UninstallSessionSnapshot, String> {
+    let storage = state.current_storage();
+    let elevation = Arc::clone(&state.elevation);
+    let sessions = Arc::clone(&state.uninstall_sessions);
+    let meta_map = Arc::clone(&state.uninstall_session_meta);
+    let needs_elev = uninstall_requires_elevation(&app);
+    let app_name = app.name.clone();
+
+    let (snapshot, is_elevated) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(UninstallSessionSnapshot, bool), String> {
+            if needs_elev && !is_process_elevated() {
+                let val = elevation
+                    .execute(WorkerRequest::StartUninstallSession {
+                        app: Box::new(app),
+                        quiet,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let snap = serde_json::from_value::<UninstallSessionSnapshot>(val)
+                    .map_err(|e| e.to_string())?;
+                Ok((snap, true))
+            } else {
+                match sessions.start_session(&app, quiet) {
+                    Ok(snap) => Ok((snap, false)),
+                    Err(CoreError::ElevationRequired(_)) => {
+                        let val = elevation
+                            .execute(WorkerRequest::StartUninstallSession {
+                                app: Box::new(app),
+                                quiet,
+                            })
+                            .map_err(|e| e.to_string())?;
+                        let snap = serde_json::from_value::<UninstallSessionSnapshot>(val)
+                            .map_err(|e| e.to_string())?;
+                        Ok((snap, true))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if let Ok(mut guard) = meta_map.lock() {
+        if guard.len() >= 64 {
+            let logged_ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, m)| m.logged)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for id in logged_ids {
+                guard.remove(&id);
+                if guard.len() < 48 {
+                    break;
+                }
+            }
+        }
+        guard.insert(
+            snapshot.session_id.clone(),
+            UninstallSessionMeta {
+                app_name,
+                quiet,
+                is_elevated,
+                logged: false,
+            },
+        );
+    }
+
+    record_uninstall_session_log(&storage, &meta_map, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn poll_uninstall_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<UninstallSessionSnapshot, String> {
+    let storage = state.current_storage();
+    let elevation = Arc::clone(&state.elevation);
+    let sessions = Arc::clone(&state.uninstall_sessions);
+    let meta_map = Arc::clone(&state.uninstall_session_meta);
+
+    let is_elevated = meta_map
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&session_id).map(|m| m.is_elevated))
+        .unwrap_or(false);
+
+    let sid = session_id.clone();
+    let snapshot = tauri::async_runtime::spawn_blocking(
+        move || -> Result<UninstallSessionSnapshot, String> {
+            if is_elevated {
+                let val = elevation
+                    .execute(WorkerRequest::PollUninstallSession { session_id: sid })
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value::<UninstallSessionSnapshot>(val).map_err(|e| e.to_string())
+            } else {
+                sessions
+                    .poll_session(&sid)
+                    .ok_or_else(|| format!("Uninstall session '{}' not found", sid))
+            }
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())??;
+
+    record_uninstall_session_log(&storage, &meta_map, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn detach_uninstall_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<UninstallSessionSnapshot, String> {
+    let storage = state.current_storage();
+    let elevation = Arc::clone(&state.elevation);
+    let sessions = Arc::clone(&state.uninstall_sessions);
+    let meta_map = Arc::clone(&state.uninstall_session_meta);
+
+    let is_elevated = meta_map
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&session_id).map(|m| m.is_elevated))
+        .unwrap_or(false);
+
+    let sid = session_id.clone();
+    let snapshot = tauri::async_runtime::spawn_blocking(
+        move || -> Result<UninstallSessionSnapshot, String> {
+            if is_elevated {
+                let val = elevation
+                    .execute(WorkerRequest::DetachUninstallSession { session_id: sid })
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value::<UninstallSessionSnapshot>(val).map_err(|e| e.to_string())
+            } else {
+                sessions
+                    .detach_session(&sid)
+                    .ok_or_else(|| format!("Uninstall session '{}' not found", sid))
+            }
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())??;
+
+    record_uninstall_session_log(&storage, &meta_map, &snapshot);
+    Ok(snapshot)
 }
 
 #[tauri::command]

@@ -278,7 +278,19 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
         message: "Uninstaller failed with exit code 1603",
       },
     ]) {
-      const runSpy = vi.spyOn(api, "runUninstall").mockResolvedValue(badResult);
+      const startSpy = vi.spyOn(api, "startUninstallSession").mockResolvedValue({
+        sessionId: "sess-bad",
+        phase: "finished",
+        elapsedSecs: 1,
+        rootPid: 4321,
+        rootExited: true,
+        rootExitCode: badResult.exitCode,
+        activeProcesses: [],
+        ignoredBystanders: [],
+        detached: false,
+        result: badResult,
+        error: null,
+      });
       const scanSpy = vi.spyOn(api, "scanAppLeftovers").mockResolvedValue([]);
       const onClose = vi.fn();
 
@@ -306,7 +318,7 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
         startBtn!.click();
       });
 
-      expect(runSpy).toHaveBeenCalledTimes(1);
+      expect(startSpy).toHaveBeenCalledTimes(1);
       expect(scanSpy).not.toHaveBeenCalled();
 
       // Still on prepare stage with Start Uninstall button and notice visible
@@ -316,7 +328,7 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
       await act(async () => {
         root.unmount();
       });
-      runSpy.mockRestore();
+      startSpy.mockRestore();
       scanSpy.mockRestore();
     }
   });
@@ -324,13 +336,25 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
   it("scans leftovers in single wizard when uninstall returns rebootRequired (3010)", async () => {
     const dict = getDict("en");
     const app = makeApp("app-reboot", "RebootApp");
-    vi.spyOn(api, "runUninstall").mockResolvedValue({
-      launched: true,
-      exitCode: 3010,
-      timedOut: false,
-      outcome: "rebootRequired",
-      canScanLeftovers: true,
-      message: "Uninstaller completed and requires a system reboot (exit code 3010)",
+    vi.spyOn(api, "startUninstallSession").mockResolvedValue({
+      sessionId: "sess-reboot",
+      phase: "finished",
+      elapsedSecs: 2,
+      rootPid: 5120,
+      rootExited: true,
+      rootExitCode: 3010,
+      activeProcesses: [],
+      ignoredBystanders: [],
+      detached: false,
+      result: {
+        launched: true,
+        exitCode: 3010,
+        timedOut: false,
+        outcome: "rebootRequired",
+        canScanLeftovers: true,
+        message: "Uninstaller completed and requires a system reboot (exit code 3010)",
+      },
+      error: null,
     });
     const scanSpy = vi.spyOn(api, "scanAppLeftovers").mockResolvedValue([]);
 
@@ -362,6 +386,251 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it("shows live child process wait controls and lets user stop waiting without scanning leftovers", async () => {
+    const dict = getDict("en");
+    const app = makeApp("app-hung", "SecuritySuite");
+    vi.spyOn(api, "startUninstallSession").mockResolvedValue({
+      sessionId: "sess-hung-stop",
+      phase: "waitingChildren",
+      elapsedSecs: 16,
+      rootPid: 10748,
+      rootExited: true,
+      rootExitCode: 0,
+      activeProcesses: [{ pid: 14820, name: "HRUninstHelper.exe", isBystander: false }],
+      ignoredBystanders: [{ pid: 9412, name: "dllhost.exe", isBystander: true }],
+      detached: false,
+      result: null,
+      error: null,
+    });
+    const detachSpy = vi.spyOn(api, "detachUninstallSession").mockResolvedValue({
+      sessionId: "sess-hung-stop",
+      phase: "finished",
+      elapsedSecs: 16,
+      rootPid: 10748,
+      rootExited: true,
+      rootExitCode: 0,
+      activeProcesses: [],
+      ignoredBystanders: [],
+      detached: true,
+      result: {
+        launched: true,
+        exitCode: 0,
+        timedOut: false,
+        outcome: "stillRunning",
+        canScanLeftovers: false,
+        message: "Stopped waiting for uninstaller process tree at user request",
+      },
+      error: null,
+    });
+    const scanSpy = vi.spyOn(api, "scanAppLeftovers").mockResolvedValue([]);
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <UninstallWizardModal
+          dict={dict}
+          status={null}
+          app={app}
+          initialQuiet={false}
+          settings={defaultSettings}
+          onClose={() => {}}
+          onStatusRefresh={() => {}}
+        />,
+      );
+    });
+
+    const startBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes(dict.wizard.startUninstall),
+    );
+    await act(async () => {
+      startBtn!.click();
+    });
+
+    expect(container.textContent).toContain(dict.wizard.waitingChildren);
+    expect(container.textContent).toContain("HRUninstHelper.exe (PID 14820)");
+    expect(container.textContent).toContain("00:16");
+    expect(container.textContent).toContain(dict.wizard.waitingStuckHint);
+
+    const stopBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes(dict.wizard.stopWaiting),
+    );
+    expect(stopBtn).toBeTruthy();
+
+    await act(async () => {
+      stopBtn!.click();
+    });
+
+    expect(detachSpy).toHaveBeenCalledWith("sess-hung-stop");
+    expect(scanSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain(dict.wizard.outcomeDetachedTitle);
+    expect(container.textContent).toContain(dict.wizard.startUninstall);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("lets user detach from lingering child wait and proceed directly to leftover scan", async () => {
+    const dict = getDict("en");
+    const app = makeApp("app-hung-proceed", "SecuritySuite");
+    vi.spyOn(api, "startUninstallSession").mockResolvedValue({
+      sessionId: "sess-hung-proceed",
+      phase: "waitingChildren",
+      elapsedSecs: 18,
+      rootPid: 10748,
+      rootExited: true,
+      rootExitCode: 0,
+      activeProcesses: [{ pid: 14820, name: "HRUninstHelper.exe", isBystander: false }],
+      ignoredBystanders: [],
+      detached: false,
+      result: null,
+      error: null,
+    });
+    const detachSpy = vi.spyOn(api, "detachUninstallSession").mockResolvedValue({
+      sessionId: "sess-hung-proceed",
+      phase: "finished",
+      elapsedSecs: 18,
+      rootPid: 10748,
+      rootExited: true,
+      rootExitCode: 0,
+      activeProcesses: [],
+      ignoredBystanders: [],
+      detached: true,
+      result: {
+        launched: true,
+        exitCode: 0,
+        timedOut: false,
+        outcome: "stillRunning",
+        canScanLeftovers: false,
+        message: "Stopped waiting for uninstaller process tree at user request",
+      },
+      error: null,
+    });
+    const scanSpy = vi.spyOn(api, "scanAppLeftovers").mockResolvedValue([]);
+    const onStatusRefresh = vi.fn();
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <UninstallWizardModal
+          dict={dict}
+          status={null}
+          app={app}
+          initialQuiet={false}
+          settings={defaultSettings}
+          onClose={() => {}}
+          onStatusRefresh={onStatusRefresh}
+        />,
+      );
+    });
+
+    const startBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes(dict.wizard.startUninstall),
+    );
+    await act(async () => {
+      startBtn!.click();
+    });
+
+    const proceedBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes(dict.wizard.proceedToScan),
+    );
+    expect(proceedBtn).toBeTruthy();
+
+    await act(async () => {
+      proceedBtn!.click();
+    });
+
+    expect(detachSpy).toHaveBeenCalledWith("sess-hung-proceed");
+    expect(onStatusRefresh).toHaveBeenCalledTimes(1);
+    expect(scanSpy).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain(dict.wizard.noLeftoversTitle);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("displays bystander auto-detach hint and advances automatically when poll completes", async () => {
+    vi.useFakeTimers();
+    try {
+      const dict = getDict("en");
+      const app = makeApp("app-bystander", "HuorongSecurity");
+      vi.spyOn(api, "startUninstallSession").mockResolvedValue({
+        sessionId: "sess-bystander",
+        phase: "waitingChildren",
+        elapsedSecs: 6,
+        rootPid: 10748,
+        rootExited: true,
+        rootExitCode: 0,
+        activeProcesses: [],
+        ignoredBystanders: [{ pid: 9412, name: "dllhost.exe", isBystander: true }],
+        detached: false,
+        result: null,
+        error: null,
+      });
+      const pollSpy = vi.spyOn(api, "pollUninstallSession").mockResolvedValue({
+        sessionId: "sess-bystander",
+        phase: "finished",
+        elapsedSecs: 8,
+        rootPid: 10748,
+        rootExited: true,
+        rootExitCode: 0,
+        activeProcesses: [],
+        ignoredBystanders: [{ pid: 9412, name: "dllhost.exe", isBystander: true }],
+        detached: false,
+        result: {
+          launched: true,
+          exitCode: 0,
+          timedOut: false,
+          outcome: "succeeded",
+          canScanLeftovers: true,
+          message:
+            "Uninstaller completed successfully (exit code 0); detached lingering bystander process(es): dllhost.exe",
+        },
+        error: null,
+      });
+      const scanSpy = vi.spyOn(api, "scanAppLeftovers").mockResolvedValue([]);
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          <UninstallWizardModal
+            dict={dict}
+            status={null}
+            app={app}
+            initialQuiet={false}
+            settings={defaultSettings}
+            onClose={() => {}}
+            onStatusRefresh={() => {}}
+          />,
+        );
+      });
+
+      const startBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes(dict.wizard.startUninstall),
+      );
+      await act(async () => {
+        startBtn!.click();
+      });
+
+      expect(container.textContent).toContain("dllhost.exe");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+
+      expect(pollSpy).toHaveBeenCalledWith("sess-bystander");
+      expect(scanSpy).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain(dict.wizard.noLeftoversTitle);
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("requires explicit user confirmation before permanently deleting recycle-failed items and displays incomplete backups", async () => {

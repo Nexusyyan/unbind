@@ -39,6 +39,7 @@ import type {
   TrackMode,
   TraySnapshot,
   UninstallExecutionResult,
+  UninstallSessionSnapshot,
   UpdateCheckResult,
   UpdateProgressEvent,
   UpdateStateSnapshot,
@@ -205,6 +206,10 @@ let previewDownloadTimer: number | null = null;
 const previewProgressListeners = new Set<(event: UpdateProgressEvent) => void>();
 const previewDevCacheProgressListeners = new Set<(event: DevCacheScanProgress) => void>();
 let previewDevCacheCancelled = false;
+const previewUninstallSessions = new Map<
+  string,
+  { appName: string; mode: string; polls: number; snapshot: UninstallSessionSnapshot }
+>();
 
 function emitPreviewProgress(next: UpdateProgressEvent) {
   previewUpdateProgress = next;
@@ -1530,6 +1535,161 @@ export const api = {
       };
     }
     return invoke<UninstallExecutionResult>("run_uninstall", { app, quiet });
+  },
+
+  async startUninstallSession(
+    app: InstalledApp,
+    quiet: boolean,
+  ): Promise<UninstallSessionSnapshot> {
+    if (!isTauriRuntime()) {
+      const waitMode = getPreviewQueryParam("previewUninstallWait");
+      const sessionId = `preview-uninst-${Date.now()}`;
+      if (waitMode === "children" || waitMode === "root" || waitMode === "bystander") {
+        const snapshot: UninstallSessionSnapshot =
+          waitMode === "root"
+            ? {
+                sessionId,
+                phase: "runningRoot",
+                elapsedSecs: 16,
+                rootPid: 10748,
+                rootExited: false,
+                rootExitCode: null,
+                activeProcesses: [{ pid: 10748, name: "uninst.exe", isBystander: false }],
+                ignoredBystanders: [],
+                detached: false,
+                result: null,
+                error: null,
+              }
+            : waitMode === "bystander"
+              ? {
+                  sessionId,
+                  phase: "waitingChildren",
+                  elapsedSecs: 6,
+                  rootPid: 10748,
+                  rootExited: true,
+                  rootExitCode: 0,
+                  activeProcesses: [],
+                  ignoredBystanders: [
+                    { pid: 9412, name: "dllhost.exe", isBystander: true },
+                    { pid: 19864, name: "chrome.exe", isBystander: true },
+                  ],
+                  detached: false,
+                  result: null,
+                  error: null,
+                }
+              : {
+                  sessionId,
+                  phase: "waitingChildren",
+                  elapsedSecs: 16,
+                  rootPid: 10748,
+                  rootExited: true,
+                  rootExitCode: 0,
+                  activeProcesses: [
+                    { pid: 14820, name: "HRUninstHelper.exe", isBystander: false },
+                  ],
+                  ignoredBystanders: [{ pid: 9412, name: "dllhost.exe", isBystander: true }],
+                  detached: false,
+                  result: null,
+                  error: null,
+                };
+        previewUninstallSessions.set(sessionId, {
+          appName: app.name,
+          mode: waitMode,
+          polls: 0,
+          snapshot,
+        });
+        return { ...snapshot };
+      }
+
+      const result: UninstallExecutionResult = {
+        launched: true,
+        exitCode: 0,
+        timedOut: false,
+        outcome: "succeeded",
+        canScanLeftovers: true,
+        message: `Preview uninstall simulated for ${app.name}`,
+      };
+      return {
+        sessionId,
+        phase: "finished",
+        elapsedSecs: 0,
+        rootPid: null,
+        rootExited: true,
+        rootExitCode: 0,
+        activeProcesses: [],
+        ignoredBystanders: [],
+        detached: false,
+        result,
+        error: null,
+      };
+    }
+    return invoke<UninstallSessionSnapshot>("start_uninstall_session", { app, quiet });
+  },
+
+  async pollUninstallSession(sessionId: string): Promise<UninstallSessionSnapshot> {
+    if (!isTauriRuntime()) {
+      const entry = previewUninstallSessions.get(sessionId);
+      if (!entry) {
+        throw new Error(`Uninstall session '${sessionId}' not found`);
+      }
+      entry.polls += 1;
+      entry.snapshot = {
+        ...entry.snapshot,
+        elapsedSecs: entry.snapshot.elapsedSecs + 1,
+      };
+      if (entry.mode === "bystander" && entry.polls >= 4) {
+        entry.snapshot = {
+          ...entry.snapshot,
+          phase: "finished",
+          activeProcesses: [],
+          result: {
+            launched: true,
+            exitCode: 0,
+            timedOut: false,
+            outcome: "succeeded",
+            canScanLeftovers: true,
+            message:
+              "Uninstaller completed successfully (exit code 0); detached lingering bystander process(es): chrome.exe, dllhost.exe",
+          },
+        };
+      }
+      return { ...entry.snapshot };
+    }
+    return invoke<UninstallSessionSnapshot>("poll_uninstall_session", { sessionId });
+  },
+
+  async detachUninstallSession(sessionId: string): Promise<UninstallSessionSnapshot> {
+    if (!isTauriRuntime()) {
+      const entry = previewUninstallSessions.get(sessionId);
+      const next: UninstallSessionSnapshot = {
+        ...(entry?.snapshot ?? {
+          sessionId,
+          phase: "finished" as const,
+          elapsedSecs: 0,
+          rootPid: null,
+          rootExited: false,
+          rootExitCode: null,
+          activeProcesses: [],
+          ignoredBystanders: [],
+          detached: true,
+          result: null,
+          error: null,
+        }),
+        phase: "finished",
+        detached: true,
+        result: {
+          launched: true,
+          exitCode: entry?.snapshot.rootExitCode ?? null,
+          timedOut: false,
+          outcome: "stillRunning",
+          canScanLeftovers: false,
+          message: "Stopped waiting for uninstaller process tree at user request",
+        },
+      };
+      previewUninstallSessions.delete(sessionId);
+      return next;
+    }
+    return invoke<UninstallSessionSnapshot>("detach_uninstall_session", { sessionId });
   },
 
   async scanAppLeftovers(app: InstalledApp): Promise<LeftoverItem[]> {

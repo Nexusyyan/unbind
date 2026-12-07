@@ -301,6 +301,41 @@ pub struct UninstallExecutionResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UninstallWaitPhase {
+    RunningRoot,
+    WaitingChildren,
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedJobProcess {
+    pub pid: u32,
+    pub name: String,
+    pub is_bystander: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallSessionSnapshot {
+    pub session_id: String,
+    pub phase: UninstallWaitPhase,
+    pub elapsed_secs: u64,
+    pub root_pid: Option<u32>,
+    pub root_exited: bool,
+    pub root_exit_code: Option<i32>,
+    #[serde(default)]
+    pub active_processes: Vec<TrackedJobProcess>,
+    #[serde(default)]
+    pub ignored_bystanders: Vec<TrackedJobProcess>,
+    pub detached: bool,
+    pub result: Option<UninstallExecutionResult>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 impl UninstallExecutionResult {
     pub fn is_success(&self) -> bool {
         matches!(
