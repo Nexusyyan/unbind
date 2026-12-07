@@ -77,24 +77,24 @@ function getPreviewUpdateMode(): string | null {
 function buildPreviewMockUpdate(platform: PlatformKind): UpdateCheckResult {
   const isMac = platform === "macos";
   return {
-    currentVersion: "0.6.1",
-    latestVersion: "0.6.2",
-    latestTag: "v0.6.2",
+    currentVersion: "0.6.2",
+    latestVersion: "0.6.3",
+    latestTag: "v0.6.3",
     hasUpdate: true,
-    releaseUrl: "https://github.com/Nexusyyan/unbind/releases/tag/v0.6.2",
-    publishedAt: "2026-12-01T08:00:00Z",
+    releaseUrl: "https://github.com/Nexusyyan/unbind/releases/tag/v0.6.3",
+    publishedAt: "2026-12-08T08:00:00Z",
     notesPreview: isMac
-      ? "### Highlights\n- Installed Software Inventory Baseline Diff with stable identity matching and legacy export scope guardrails\n- Safer cleanup: keep original files intact when Recycle Bin/Trash fails and block incomplete registry tree deletions\n- Canonical uninstall outcome classification and rollback provenance preservation"
-      : "### Highlights\n- Installed Software Inventory Baseline Diff with stable identity matching and legacy export scope guardrails\n- Safer cleanup: keep original files intact when Recycle Bin fails and block incomplete registry tree deletions\n- Canonical uninstall outcome classification and rollback provenance preservation",
+      ? "### Highlights\n- Non-blocking native uninstall tracking with live elapsed timer, tracked process chips, and manual Stop Waiting / Scan Leftovers controls\n- Smart Job Object bystander detection auto-detaches lingering non-uninstaller helpers without blocking cleanup"
+      : "### Highlights\n- Non-blocking Windows Job Object uninstall tracking with automatic bystander process detach (dllhost.exe, survey browsers, Explorer)\n- Live elapsed timer, tracked process chips, and manual Stop Waiting / Finished? Scan Leftovers controls in the Uninstall Wizard\n- Zero elevated-IPC deadlocks when detaching from lingering vendor uninstallers",
     exeAssetName: isMac
-      ? "unbind-v0.6.2-aarch64-macos.app.tar.gz"
-      : "unbind-v0.6.2-x86_64-windows.exe",
+      ? "unbind-v0.6.3-aarch64-macos.app.tar.gz"
+      : "unbind-v0.6.3-x86_64-windows.exe",
     exeAssetUrl: isMac
-      ? "https://github.com/Nexusyyan/unbind/releases/download/v0.6.2/unbind-v0.6.2-aarch64-macos.app.tar.gz"
-      : "https://github.com/Nexusyyan/unbind/releases/download/v0.6.2/unbind-v0.6.2-x86_64-windows.exe",
+      ? "https://github.com/Nexusyyan/unbind/releases/download/v0.6.3/unbind-v0.6.3-aarch64-macos.app.tar.gz"
+      : "https://github.com/Nexusyyan/unbind/releases/download/v0.6.3/unbind-v0.6.3-x86_64-windows.exe",
     exeAssetSize: isMac ? 9_840_640 : 7_340_032,
     checksumsUrl:
-      "https://github.com/Nexusyyan/unbind/releases/download/v0.6.2/SHA256SUMS.txt",
+      "https://github.com/Nexusyyan/unbind/releases/download/v0.6.3/SHA256SUMS.txt",
   };
 }
 
@@ -1435,7 +1435,7 @@ export const api = {
         capabilities: isMac
           ? MACOS_DEFAULT_CAPABILITIES
           : WINDOWS_DEFAULT_CAPABILITIES,
-        appVersion: "0.6.1",
+        appVersion: "0.6.2",
       };
     }
     return invoke<SystemStatus>("get_system_status");
@@ -1463,7 +1463,7 @@ export const api = {
       ensurePreviewState();
       const platform = getPreviewPlatform();
       return {
-        appVersion: "0.6.1",
+        appVersion: "0.6.2",
         isElevated: false,
         workerConnected: false,
         portableMode: Boolean(previewSettingsState?.portableMode),
@@ -2235,19 +2235,19 @@ export const api = {
         previewUpdateProgress = {
           stage: "ready",
           version: mockUpdate.latestVersion,
-          tag: mockUpdate.latestTag ?? "v0.6.1",
+          tag: mockUpdate.latestTag ?? "v0.6.3",
           downloadedBytes: mockUpdate.exeAssetSize ?? 7_340_032,
           totalBytes: mockUpdate.exeAssetSize ?? 7_340_032,
           percent: 100,
           error: null,
           staged: {
             version: mockUpdate.latestVersion,
-            tag: mockUpdate.latestTag ?? "v0.6.1",
-            assetName: mockUpdate.exeAssetName ?? "unbind-v0.6.1-x86_64-windows.exe",
+            tag: mockUpdate.latestTag ?? "v0.6.3",
+            assetName: mockUpdate.exeAssetName ?? "unbind-v0.6.3-x86_64-windows.exe",
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             fileSize: mockUpdate.exeAssetSize ?? 7_340_032,
-            stagedExePath: "/tmp/unbind-updater/stage-0.6.1/Unbind.app",
-            stagingDir: "/tmp/unbind-updater/stage-0.6.1",
+            stagedExePath: "/tmp/unbind-updater/stage-0.6.3/Unbind.app",
+            stagingDir: "/tmp/unbind-updater/stage-0.6.3",
           },
         };
       }
@@ -2319,11 +2319,11 @@ export const api = {
               staged: {
                 version: target.latestVersion,
                 tag: target.latestTag ?? `v${target.latestVersion}`,
-                assetName: target.exeAssetName ?? "unbind-v0.6.2-x86_64-windows.exe",
+                assetName: target.exeAssetName ?? "unbind-v0.6.3-x86_64-windows.exe",
                 sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                 fileSize: total,
-                stagedExePath: "/tmp/unbind-updater/stage-0.6.2/Unbind.app",
-                stagingDir: "/tmp/unbind-updater/stage-0.6.2",
+                stagedExePath: "/tmp/unbind-updater/stage-0.6.3/Unbind.app",
+                stagingDir: "/tmp/unbind-updater/stage-0.6.3",
               },
             });
           }, 420);

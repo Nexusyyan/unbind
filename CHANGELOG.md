@@ -4,6 +4,15 @@ All notable changes to **Unbind** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-08
+
+### Fixed
+- **Windows Job Object Uninstaller Hang Prevention (`uninstaller/mod.rs`, `ipc.rs`, `commands.rs`)**:
+  - Inspect live Job Object member PIDs via `JobObjectBasicProcessIdList` + `QueryFullProcessImageNameW` (skipping already-terminated zombie handles) and automatically detach after a short settle window once the root uninstaller exits and only known non-uninstaller bystander processes remain (such as `dllhost.exe`, feedback survey browsers, `explorer.exe`, `conhost.exe`, or `WerFault.exe`), preserving exact exit-code outcome classification (`Succeeded`, `RebootRequired`, `Cancelled`, `Failed`).
+  - Replaced blocking single-RPC uninstall tracking with a non-blocking `UninstallSessionManager` (`start_uninstall_session` / `poll_uninstall_session` / `detach_uninstall_session`) and `spawn_blocking` isolation so neither the Tokio runtime nor the elevated Named Pipe mutex can deadlock when an uninstaller lingers.
+- **Uninstall Wizard Live Wait Telemetry & Escape Hatches (`UninstallWizardModal.tsx`)**:
+  - Surfaced elapsed wait duration, active tracked process chips (`name (PID)`), and automatic bystander-detach notices during Step 2, plus explicit **Stop Waiting** (safe return without scanning) and **Finished? Scan Leftovers** (cleanly detach wait and proceed directly to leftover review) controls so users are never trapped on lingering vendor uninstallers.
+
 ## [0.6.1] - 2026-12-01
 
 ### Added
