@@ -11,8 +11,10 @@ import type {
   CleanupReport,
   InstalledApp,
   LeftoverItem,
+  SystemStatus,
   UninstallExecutionResult,
 } from "../types";
+import { WINDOWS_DEFAULT_CAPABILITIES } from "./platform";
 import { formatLeftoverReason } from "./leftoverReason";
 import {
   formatUninstallOutcomeNotice,
@@ -61,6 +63,19 @@ const defaultSettings: AppSettings = {
   showWindowsUpdates: false,
   language: "en",
   theme: "light",
+};
+
+const windowsStatus: SystemStatus = {
+  isElevated: false,
+  workerConnected: false,
+  portableMode: false,
+  dataDir: "C:\\Temp\\unbind-data",
+  windowsVersion: "Windows 11 24H2 (x64)",
+  appVersion: "0.6.2",
+  platform: "windows",
+  osVersion: "Windows 11 24H2 (x64)",
+  arch: "x64",
+  capabilities: WINDOWS_DEFAULT_CAPABILITIES,
 };
 
 describe("uninstallOutcome shared classification", () => {
@@ -299,7 +314,7 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
         root.render(
           <UninstallWizardModal
             dict={dict}
-            status={null}
+            status={windowsStatus}
             app={app}
             initialQuiet={false}
             settings={defaultSettings}
@@ -363,7 +378,7 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
       root.render(
         <UninstallWizardModal
           dict={dict}
-          status={null}
+          status={windowsStatus}
           app={app}
           initialQuiet={false}
           settings={defaultSettings}
@@ -431,7 +446,7 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
       root.render(
         <UninstallWizardModal
           dict={dict}
-          status={null}
+          status={windowsStatus}
           app={app}
           initialQuiet={false}
           settings={defaultSettings}
@@ -516,7 +531,7 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
       root.render(
         <UninstallWizardModal
           dict={dict}
-          status={null}
+          status={windowsStatus}
           app={app}
           initialQuiet={false}
           settings={defaultSettings}
@@ -598,7 +613,7 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
         root.render(
           <UninstallWizardModal
             dict={dict}
-            status={null}
+            status={windowsStatus}
             app={app}
             initialQuiet={false}
             settings={defaultSettings}
@@ -741,7 +756,7 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
       root.render(
         <UninstallWizardModal
           dict={dict}
-          status={null}
+          status={windowsStatus}
           app={app}
           initialQuiet={false}
           skipNative

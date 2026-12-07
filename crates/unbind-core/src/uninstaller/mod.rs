@@ -7,9 +7,11 @@ use crate::discovery::appx::remove_appx_package;
 use crate::models::{
     CleanupItemResult, CleanupOptions, CleanupReport, CoreError, CoreResult, InstalledApp,
     LeftoverItem, LeftoverKind, RegistryBackupExportResult, RegistryBackupItemStatus,
-    RegistryCleanupAction, TrackedJobProcess, UninstallExecutionResult, UninstallOutcome,
-    UninstallSessionSnapshot, UninstallWaitPhase,
+    RegistryCleanupAction, UninstallExecutionResult, UninstallOutcome, UninstallSessionSnapshot,
+    UninstallWaitPhase,
 };
+#[cfg(any(windows, test))]
+use crate::models::TrackedJobProcess;
 #[cfg(not(target_os = "macos"))]
 use crate::models::AppKind;
 #[cfg(not(windows))]
@@ -1863,7 +1865,12 @@ mod tests {
             "msiexec.exe"
         );
 
-        let bystanders = vec![
+        let mixed = vec![
+            TrackedJobProcess {
+                pid: 1001,
+                name: "Au_.exe".to_string(),
+                is_bystander: false,
+            },
             TrackedJobProcess {
                 pid: 2001,
                 name: "dllhost.exe".to_string(),
@@ -1875,6 +1882,10 @@ mod tests {
                 is_bystander: true,
             },
         ];
+        let (primary_list, bystanders) = partition_job_processes(mixed);
+        assert_eq!(primary_list.len(), 1);
+        assert_eq!(primary_list[0].name, "Au_.exe");
+        assert_eq!(bystanders.len(), 2);
 
         let ok = format_bystander_completion_result(Some(0), None, &bystanders);
         assert_eq!(ok.outcome, UninstallOutcome::Succeeded);
