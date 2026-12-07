@@ -139,6 +139,9 @@ jobs:
           console.log("OK: all source files are pure 7-bit ASCII");
           EOF
 
+      - name: Privacy and secret hygiene check
+        run: node scripts/check-privacy.mjs
+
       - name: TypeScript typecheck
         run: pnpm typecheck
 
