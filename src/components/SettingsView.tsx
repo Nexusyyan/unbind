@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { ReleaseNotesView } from "./ReleaseNotesView";
 import type { Dict, Locale } from "../i18n";
 import type {
   AppSettings,
@@ -827,6 +828,7 @@ export function SettingsView({
                       {releaseNotesText && (
                         <button
                           type="button"
+                          aria-expanded={showReleaseNotes}
                           onClick={() => setShowReleaseNotes((v) => !v)}
                           className="ui-btn-ghost h-7.5 px-2 text-[11.5px]"
                         >
@@ -857,9 +859,10 @@ export function SettingsView({
                   </div>
 
                   {showReleaseNotes && releaseNotesText && (
-                    <pre className="max-h-40 overflow-y-auto rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[var(--text-secondary)]">
-                      {releaseNotesText}
-                    </pre>
+                    <ReleaseNotesView
+                      raw={releaseNotesText}
+                      emptyFallback={dict.settings.releaseNotesEmpty}
+                    />
                   )}
                 </div>
               ) : updateCheck ? (

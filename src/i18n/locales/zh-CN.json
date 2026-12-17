@@ -658,6 +658,7 @@
     "updateNoAssetMac": "该版本未附带可校验的 macOS 更新包，请前往 GitHub Releases 手动下载。",
     "releaseNotes": "发行说明",
     "hideReleaseNotes": "收起说明",
+    "releaseNotesEmpty": "请前往 GitHub Releases 查看该版本的完整更新说明。",
     "updatedToastTitle": "Unbind 已更新至 v{version}",
     "updatedToastDetail": "已从 v{from} 无缝完成原地升级。",
     "updateRollbackToastTitle": "更新未能完成，已自动保留原版本",

@@ -658,6 +658,7 @@
     "updateNoAssetMac": "No verified macOS app archive was found in this release. Open GitHub Releases to download manually.",
     "releaseNotes": "Release Notes",
     "hideReleaseNotes": "Hide Notes",
+    "releaseNotesEmpty": "Open GitHub Releases to view full details for this version.",
     "updatedToastTitle": "Unbind updated to v{version}",
     "updatedToastDetail": "Upgraded smoothly from v{from}.",
     "updateRollbackToastTitle": "Update could not complete; previous version restored",

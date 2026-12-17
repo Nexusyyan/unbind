@@ -637,6 +637,33 @@
     color: var(--text-primary);
     box-shadow: none;
   }
+
+  .ui-release-notes {
+    --rn-scrollbar-thumb: var(--text-tertiary);
+    --rn-scrollbar-track: transparent;
+    scrollbar-width: thin;
+    scrollbar-color: var(--rn-scrollbar-thumb) var(--rn-scrollbar-track);
+  }
+
+  @supports not (scrollbar-color: auto) {
+    .ui-release-notes {
+      scrollbar-width: auto;
+    }
+
+    .ui-release-notes::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+
+    .ui-release-notes::-webkit-scrollbar-thumb {
+      background: var(--rn-scrollbar-thumb);
+      border-radius: var(--radius-pill);
+    }
+
+    .ui-release-notes::-webkit-scrollbar-track {
+      background: var(--rn-scrollbar-track);
+    }
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
