@@ -4,6 +4,17 @@ All notable changes to **Unbind** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3] - 2026-12-20
+
+### Fixed
+- **Windows File Association, Default App (`UserChoice`), and Shell Cache Leftover Cleanup (`leftover.rs`, `safety.rs`, `uninstaller/mod.rs`)**:
+  - Preserved specific `WindowsApps\<PackageFullName>` install paths as read-only reference anchors (`reference_install_dir_norm`) for Store/MSIX apps while keeping `WindowsApps` strictly protected from direct filesystem deletion, fixing skipped registry scans after uninstalling Store apps such as ImageGlass.
+  - Added full Windows file-association leftover scanning across `RegisteredApplications` + `Capabilities\FileAssociations`/`URLAssociations`, `Software\Classes\<ProgID>`, `Software\Classes\Applications\<exe>`, `Software\Classes\.<ext>` (`(Default)`, `OpenWithProgids`, `OpenWithList`), `Explorer\FileExts\.<ext>` (`OpenWithProgids`, `OpenWithList`, `UserChoice`, `UserChoiceLatest`), `Shell\Associations\UrlAssociations`, `ApplicationAssociationToasts`, and dead-target `MuiCache` entries, with live-external executable guardrails to never touch associations belonging to another installed binary.
+  - Expanded protected registry container guardrails (`Classes\.<ext>`, `FileExts\.<ext>`, `OpenWithProgids`, `OpenWithList`, `RegisteredApplications`, `ApplicationAssociationToasts`, `UrlAssociations`), preserved `REG_NONE` (`hex(0):`) in `.reg` backups, added a `RegDeleteKeyExW` bottom-up fallback for `UserChoice` keys with `Deny SetValue` ACLs, and invoked `SHChangeNotify(SHCNE_ASSOCCHANGED, ...)` after cleanup so Windows Explorer and Open With menus refresh immediately.
+  - Prevented `build_force_target_from_path` from climbing to the parent directory when given an already-deleted folder path or bare application name.
+- **Uninstall Wizard File Associations Group & `(Default)` Registry Value Display (`UninstallWizardModal.tsx`, `en.json`, `zh-CN.json`)**:
+  - Added a dedicated collapsible **File Associations & Open With** leftover group (auto-collapsed when > 15 items, auto-expanded while filtering) and fixed empty-string `valueName` rendering so default registry values explicitly display `-> [(Default)]` instead of appearing as full key deletions.
+
 ## [0.6.2] - 2026-12-08
 
 ### Fixed
