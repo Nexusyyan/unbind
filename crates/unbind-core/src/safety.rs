@@ -508,17 +508,51 @@ pub fn is_protected_registry_key(hive: &str, subkey: &str) -> bool {
     let exact_protected = [
         "software",
         "software\\classes",
+        "software\\classes\\*",
+        "software\\classes\\allfilesystemobjects",
+        "software\\classes\\appid",
+        "software\\classes\\applications",
+        "software\\classes\\activatableclasses",
+        "software\\classes\\batfile",
+        "software\\classes\\clsid",
+        "software\\classes\\cmdfile",
+        "software\\classes\\comfile",
+        "software\\classes\\directory",
+        "software\\classes\\drive",
+        "software\\classes\\exefile",
+        "software\\classes\\extensions",
+        "software\\classes\\folder",
+        "software\\classes\\installer",
+        "software\\classes\\interface",
+        "software\\classes\\lnkfile",
+        "software\\classes\\local settings",
+        "software\\classes\\mime",
+        "software\\classes\\packagedcom",
+        "software\\classes\\regfile",
+        "software\\classes\\systemfileassociations",
+        "software\\classes\\typelib",
+        "software\\classes\\unknown",
+        "software\\classes\\virtualstore",
+        "software\\classes\\wow6432node",
+        "software\\clients",
+        "software\\clients\\mail",
+        "software\\clients\\media",
+        "software\\clients\\startmenuinternet",
+        "software\\registeredapplications",
         "software\\microsoft",
         "software\\microsoft\\windows",
         "software\\microsoft\\windows\\currentversion",
+        "software\\microsoft\\windows\\currentversion\\applicationassociationtoasts",
         "software\\microsoft\\windows\\currentversion\\uninstall",
         "software\\microsoft\\windows\\currentversion\\run",
         "software\\microsoft\\windows\\currentversion\\runonce",
         "software\\microsoft\\windows\\currentversion\\explorer",
+        "software\\microsoft\\windows\\currentversion\\explorer\\fileexts",
         "software\\microsoft\\windows\\currentversion\\app paths",
         "software\\microsoft\\windows nt",
         "software\\microsoft\\windows nt\\currentversion",
         "software\\wow6432node",
+        "software\\wow6432node\\registeredapplications",
         "software\\wow6432node\\microsoft",
         "software\\wow6432node\\microsoft\\windows",
         "software\\wow6432node\\microsoft\\windows\\currentversion",
@@ -538,6 +572,50 @@ pub fn is_protected_registry_key(hive: &str, subkey: &str) -> bool {
     ];
     if exact_protected.contains(&sub.as_str()) {
         return true;
+    }
+
+    // Protect direct file extension keys under Software\Classes\.<ext> and their shared
+    // OpenWithProgids / OpenWithList containers (only individual values or per-app subkeys
+    // beneath them should ever be removed).
+    if let Some(rest) = sub.strip_prefix("software\\classes\\.") {
+        if !rest.contains('\\')
+            || rest
+                .split_once('\\')
+                .map(|(_, tail)| tail == "openwithprogids" || tail == "openwithlist")
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+
+    // Protect Explorer\FileExts\.<ext> itself and its shared OpenWithProgids / OpenWithList
+    // containers (deleting UserChoice / UserChoiceLatest subkeys or individual values is permitted).
+    if let Some(rest) =
+        sub.strip_prefix("software\\microsoft\\windows\\currentversion\\explorer\\fileexts\\")
+    {
+        if !rest.contains('\\')
+            || rest
+                .split_once('\\')
+                .map(|(_, tail)| tail == "openwithprogids" || tail == "openwithlist")
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+
+    // Protect Shell\Associations\UrlAssociations and each protocol parent key (only UserChoice /
+    // UserChoiceLatest subkeys beneath a protocol may be removed).
+    if sub == "software\\microsoft\\windows\\shell\\associations"
+        || sub == "software\\microsoft\\windows\\shell\\associations\\urlassociations"
+    {
+        return true;
+    }
+    if let Some(rest) =
+        sub.strip_prefix("software\\microsoft\\windows\\shell\\associations\\urlassociations\\")
+    {
+        if !rest.contains('\\') {
+            return true;
+        }
     }
 
     // Never allow deleting top-level SAM/SECURITY/HARDWARE/BCD trees.
@@ -1319,6 +1397,7 @@ fn format_reg_value_line(name: &str, val: &RegValue) -> String {
     };
 
     match val.vtype {
+        REG_NONE => format!("{}=hex(0):{}\r\n", key_part, format_hex_bytes(&val.bytes)),
         REG_SZ => {
             let decoded = decode_utf16_reg(&val.bytes);
             format!("{}=\"{}\"\r\n", key_part, escape_reg_string(&decoded))
@@ -1482,7 +1561,7 @@ pub fn delete_registry_item(full_path: &str, value_name: Option<&str>) -> CoreRe
         .ok_or_else(|| CoreError::InvalidInput(format!("Invalid registry path: {}", full_path)))?;
 
     if let Some(val_name) = value_name {
-        // Deleting a single named value inside a container like Run is permitted,
+        // Deleting a single named value inside a container like Run or OpenWithProgids is permitted,
         // provided the hive itself is valid and subkey is non-empty.
         if subkey.is_empty() {
             return Err(CoreError::SafetyBlocked(
@@ -1490,13 +1569,19 @@ pub fn delete_registry_item(full_path: &str, value_name: Option<&str>) -> CoreRe
             ));
         }
         let root = open_predef_hive(&hive)?;
-        let key = root
+        let key = match root
             .open_subkey_with_flags(&subkey, KEY_SET_VALUE | KEY_WOW64_64KEY)
             .or_else(|_| root.open_subkey_with_flags(&subkey, KEY_SET_VALUE | KEY_WOW64_32KEY))
-            .map_err(|e| map_reg_err(e, full_path))?;
-        key.delete_value(val_name)
-            .map_err(|e| map_reg_err(e, full_path))?;
-        return Ok(());
+        {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(map_reg_err(e, full_path)),
+        };
+        match key.delete_value(val_name) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(map_reg_err(e, full_path)),
+        }
     }
 
     if is_protected_registry_key(&hive, &subkey) {
@@ -1507,7 +1592,8 @@ pub fn delete_registry_item(full_path: &str, value_name: Option<&str>) -> CoreRe
     }
 
     let root = open_predef_hive(&hive)?;
-    // Try standard 64-bit view first, then 32-bit view.
+    // Try standard 64-bit view first, then 32-bit view, plus DELETE-only bottom-up fallback for
+    // keys carrying a Deny SetValue ACE (such as Explorer\FileExts\.<ext>\UserChoice).
     match root.delete_subkey_all(&subkey) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1521,7 +1607,45 @@ pub fn delete_registry_item(full_path: &str, value_name: Option<&str>) -> CoreRe
             }
             Ok(())
         }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) => {
+            match delete_subkey_tree_via_delete_key(&root, &subkey, KEY_WOW64_64KEY, 0) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(map_reg_err(e, full_path)),
+            }
+        }
         Err(e) => Err(map_reg_err(e, full_path)),
+    }
+}
+
+/// Recursively delete a registry key tree using `RegDeleteKeyExW` bottom-up so keys with an
+/// explicit `Deny SetValue` ACE (like Windows `FileExts\.<ext>\UserChoice`) can still be removed
+/// cleanly without requesting `KEY_SET_VALUE`.
+#[cfg(windows)]
+fn delete_subkey_tree_via_delete_key(
+    root: &RegKey,
+    subkey: &str,
+    view_flag: u32,
+    depth: usize,
+) -> std::io::Result<()> {
+    if depth > 16 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Exceeded maximum recursive delete depth",
+        ));
+    }
+
+    if let Ok(key) = root.open_subkey_with_flags(subkey, KEY_ENUMERATE_SUB_KEYS | view_flag) {
+        let children: Vec<String> = key.enum_keys().flatten().collect();
+        for child in children {
+            let child_path = format!("{}\\{}", subkey, child);
+            delete_subkey_tree_via_delete_key(root, &child_path, view_flag, depth + 1)?;
+        }
+    }
+
+    match root.delete_subkey_with_flags(subkey, view_flag) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -2701,5 +2825,136 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.kind == RegistryBackupIssueKind::ValueEnumFailed));
+    }
+
+    #[test]
+    fn test_protected_file_association_containers() {
+        // Shared file-association containers must never be deleted as whole keys.
+        assert!(is_protected_registry_key("HKCU", "Software\\RegisteredApplications"));
+        assert!(is_protected_registry_key("HKLM", "SOFTWARE\\RegisteredApplications"));
+        assert!(is_protected_registry_key("HKCU", "Software\\Classes\\Applications"));
+        assert!(is_protected_registry_key("HKCU", "Software\\Classes\\.png"));
+        assert!(is_protected_registry_key("HKCU", "Software\\Classes\\.png\\OpenWithProgids"));
+        assert!(is_protected_registry_key("HKCU", "Software\\Classes\\.png\\OpenWithList"));
+        assert!(is_protected_registry_key(
+            "HKCU",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts"
+        ));
+        assert!(is_protected_registry_key(
+            "HKCU",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.png"
+        ));
+        assert!(is_protected_registry_key(
+            "HKCU",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.png\\OpenWithProgids"
+        ));
+        assert!(is_protected_registry_key(
+            "HKCU",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.png\\OpenWithList"
+        ));
+        assert!(is_protected_registry_key(
+            "HKCU",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\ApplicationAssociationToasts"
+        ));
+
+        // App-specific ProgIDs, Applications\<exe>, and UserChoice subkeys ARE deletable.
+        assert!(!is_protected_registry_key("HKCU", "Software\\Classes\\ImageGlass.AssocFile.PNG"));
+        assert!(!is_protected_registry_key("HKCU", "Software\\Classes\\Applications\\ImageGlass.exe"));
+        assert!(!is_protected_registry_key(
+            "HKCU",
+            "Software\\Classes\\.png\\OpenWithList\\ImageGlass.exe"
+        ));
+        assert!(!is_protected_registry_key(
+            "HKCU",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.png\\UserChoice"
+        ));
+        assert!(!is_protected_registry_key(
+            "HKCU",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.png\\UserChoiceLatest"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_default_and_reg_none_value_backup_and_delete() {
+        let test_subkey = format!("Software\\UnbindTest_AssocVals_{}", uuid::Uuid::new_v4());
+        let full_path = format!("HKCU\\{}", test_subkey);
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu.create_subkey(&test_subkey).unwrap();
+        key.set_value("", &"DemoApp.AssocFile.PNG").unwrap();
+        let none_val = RegValue {
+            bytes: Vec::new().into(),
+            vtype: REG_NONE,
+        };
+        key.set_raw_value("DemoApp.AssocFile.PNG", &none_val).unwrap();
+        drop(key);
+
+        struct Guard(String);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&self.0);
+            }
+        }
+        let _guard = Guard(test_subkey.clone());
+
+        let items = vec![
+            LeftoverItem {
+                id: "def-val".into(),
+                kind: LeftoverKind::RegistryValue,
+                path: full_path.clone(),
+                value_name: Some(String::new()),
+                size_bytes: 0,
+                confidence: crate::models::ConfidenceLevel::High,
+                reason: "Default ProgID".into(),
+                reason_code: "file_ext_default_progid".into(),
+                reason_param: Some("DemoApp.AssocFile.PNG".into()),
+                selected_by_default: true,
+                requires_elevation: false,
+                provenance: None,
+                reg_action: None,
+                previous_reg_value: None,
+            },
+            LeftoverItem {
+                id: "none-val".into(),
+                kind: LeftoverKind::RegistryValue,
+                path: full_path.clone(),
+                value_name: Some("DemoApp.AssocFile.PNG".into()),
+                size_bytes: 0,
+                confidence: crate::models::ConfidenceLevel::High,
+                reason: "OpenWithProgids".into(),
+                reason_code: "open_with_progid".into(),
+                reason_param: Some(".png".into()),
+                selected_by_default: true,
+                requires_elevation: false,
+                provenance: None,
+                reg_action: None,
+                previous_reg_value: None,
+            },
+        ];
+
+        let dir = tempdir().unwrap();
+        let backup = export_registry_backup(&items, "DemoApp", dir.path()).unwrap();
+        assert!(backup.complete);
+        let backup_path = backup.backup_path.expect("backup .reg should be created");
+        let raw_bytes = fs::read(&backup_path).unwrap();
+        let utf16: Vec<u16> = raw_bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let text = String::from_utf16_lossy(&utf16);
+        assert!(text.contains("@=\"DemoApp.AssocFile.PNG\""));
+        assert!(text.contains("\"DemoApp.AssocFile.PNG\"=hex(0):"));
+
+        // Delete both values without deleting the key itself.
+        delete_registry_item(&full_path, Some("")).unwrap();
+        delete_registry_item(&full_path, Some("DemoApp.AssocFile.PNG")).unwrap();
+        // Idempotent second delete succeeds cleanly.
+        delete_registry_item(&full_path, Some("")).unwrap();
+
+        let reopened = hkcu.open_subkey_with_flags(&test_subkey, KEY_READ).unwrap();
+        assert!(reopened.get_raw_value("").is_err());
+        assert!(reopened.get_raw_value("DemoApp.AssocFile.PNG").is_err());
     }
 }

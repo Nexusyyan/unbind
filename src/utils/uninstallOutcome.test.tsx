@@ -909,4 +909,133 @@ describe("UninstallWizardModal & BatchUninstallModal safety flows", () => {
       root.unmount();
     });
   });
+
+  it("localizes file association leftover reasons and renders (Default) registry values in dedicated group", async () => {
+    const en = getDict("en");
+    const zh = getDict("zh-CN");
+    const assocItems: LeftoverItem[] = [
+      {
+        id: "fa-1",
+        kind: "registryKey",
+        path: "HKCU\\Software\\Classes\\ImageGlass.AssocFile.PNG",
+        valueName: null,
+        sizeBytes: 0,
+        confidence: "high",
+        reason: "fallback",
+        reasonCode: "file_assoc_progid",
+        reasonParam: "ImageGlass.AssocFile.PNG",
+        selectedByDefault: true,
+        requiresElevation: false,
+      },
+      {
+        id: "fa-2",
+        kind: "registryValue",
+        path: "HKCU\\Software\\Classes\\.png",
+        valueName: "",
+        sizeBytes: 0,
+        confidence: "high",
+        reason: "fallback",
+        reasonCode: "file_ext_default_progid",
+        reasonParam: "ImageGlass.AssocFile.PNG",
+        selectedByDefault: true,
+        requiresElevation: false,
+      },
+      {
+        id: "fa-3",
+        kind: "registryValue",
+        path: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.png\\OpenWithProgids",
+        valueName: "ImageGlass.AssocFile.PNG",
+        sizeBytes: 0,
+        confidence: "high",
+        reason: "fallback",
+        reasonCode: "open_with_progid",
+        reasonParam: ".png",
+        selectedByDefault: true,
+        requiresElevation: false,
+      },
+      {
+        id: "fa-4",
+        kind: "registryValue",
+        path: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.png\\OpenWithList",
+        valueName: "c",
+        sizeBytes: 0,
+        confidence: "high",
+        reason: "fallback",
+        reasonCode: "open_with_list_ref",
+        reasonParam: "ImageGlass.exe",
+        selectedByDefault: true,
+        requiresElevation: false,
+      },
+      {
+        id: "fa-5",
+        kind: "registryKey",
+        path: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.png\\UserChoice",
+        valueName: null,
+        sizeBytes: 0,
+        confidence: "high",
+        reason: "fallback",
+        reasonCode: "file_ext_user_choice",
+        reasonParam: ".png",
+        selectedByDefault: true,
+        requiresElevation: false,
+      },
+      {
+        id: "fa-6",
+        kind: "registryValue",
+        path: "HKCU\\Software\\RegisteredApplications",
+        valueName: "ImageGlass",
+        sizeBytes: 0,
+        confidence: "high",
+        reason: "fallback",
+        reasonCode: "registered_app_ref",
+        reasonParam: "ImageGlass",
+        selectedByDefault: true,
+        requiresElevation: false,
+      },
+      {
+        id: "fa-7",
+        kind: "registryValue",
+        path: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ApplicationAssociationToasts",
+        valueName: "ImageGlass.AssocFile.PNG_.png",
+        sizeBytes: 0,
+        confidence: "high",
+        reason: "fallback",
+        reasonCode: "assoc_toast_ref",
+        reasonParam: null,
+        selectedByDefault: true,
+        requiresElevation: false,
+      },
+    ];
+
+    for (const item of assocItems) {
+      expect(formatLeftoverReason(item, en)).not.toBe("fallback");
+      expect(formatLeftoverReason(item, zh)).not.toBe("fallback");
+    }
+
+    const app = makeApp("ig-1", "ImageGlass");
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <UninstallWizardModal
+          dict={en}
+          status={windowsStatus}
+          app={app}
+          initialQuiet={false}
+          skipNative
+          preloadedLeftovers={assocItems}
+          settings={defaultSettings}
+          onClose={() => {}}
+          onStatusRefresh={() => {}}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain(en.wizard.groupFileAssociations);
+    expect(container.textContent).toContain("HKCU\\Software\\Classes\\.png  ->  [(Default)]");
+    expect(container.textContent).toContain("7/7");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });
