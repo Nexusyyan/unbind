@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod baseline;
 pub mod dev_cache;
 pub mod discovery;

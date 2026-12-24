@@ -7,8 +7,10 @@ license.workspace = true
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 flate2 = "1"
 rayon = "1.10"
+schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -19,6 +21,7 @@ trash = "5"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2.5"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 png = "0.17"

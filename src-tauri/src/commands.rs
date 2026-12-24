@@ -105,10 +105,6 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(initial_cli_action: Option<CliAction>) -> Self {
-        Self::with_storage(AppStorage::detect(), initial_cli_action)
-    }
-
     pub fn with_storage(storage: AppStorage, initial_cli_action: Option<CliAction>) -> Self {
         let run_dir = storage.run_dir();
         Self {
@@ -181,8 +177,16 @@ pub fn save_settings(
     if let Ok(mut guard) = state.storage.lock() {
         *guard = next_storage;
     }
+    tracing::info!(
+        target: "audit",
+        source = "gui",
+        action = "save_settings",
+        object_id = "settings.json",
+        "GUI settings saved"
+    );
     let _ = app_handle.emit("settings://changed", &updated);
     tray::update_tray_tooltip(&app_handle);
+    crate::update_gui_runtime_state(&app_handle, &state);
     Ok(updated)
 }
 
@@ -722,6 +726,16 @@ pub async fn clean_leftovers(
         report.succeeded, report.failed, report.scheduled_for_reboot, report.freed_bytes
     );
     let _ = storage.append_log("clean_leftovers", &app_name, &summary, report.failed == 0);
+    tracing::info!(
+        target: "audit",
+        source = "gui",
+        action = "clean_leftovers",
+        object_id = %app_name,
+        succeeded = report.succeeded,
+        failed = report.failed,
+        freed_bytes = report.freed_bytes,
+        "GUI leftover cleanup completed"
+    );
     Ok(report)
 }
 
@@ -1705,6 +1719,16 @@ pub async fn clean_dev_caches(
         "Developer Caches",
         &summary,
         report.failed == 0,
+    );
+    tracing::info!(
+        target: "audit",
+        source = "gui",
+        action = "clean_dev_caches",
+        object_id = "dev_caches",
+        succeeded = report.succeeded,
+        failed = report.failed,
+        freed_bytes = report.freed_bytes,
+        "GUI dev cache cleanup completed"
     );
     Ok(report)
 }

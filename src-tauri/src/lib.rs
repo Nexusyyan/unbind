@@ -1,12 +1,20 @@
 mod commands;
 mod elevation;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod self_update;
 mod tray;
 
+use chrono::Utc;
 use commands::AppState;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WindowEvent};
+use unbind_core::agent::{clear_gui_runtime_state, write_gui_runtime_state, GuiRuntimeState};
 use unbind_core::models::WindowBounds;
+use unbind_core::portable::AppStorage;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,13 +131,116 @@ pub(crate) fn persist_main_window_bounds(app: &tauri::AppHandle, state: &AppStat
     }
 }
 
+pub(crate) fn update_gui_runtime_state(app: &tauri::AppHandle, state: &AppState) {
+    let storage = state.current_storage();
+    let settings = storage.load_settings();
+    let main_window_visible = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    write_gui_runtime_state(
+        &storage,
+        &GuiRuntimeState {
+            pid: std::process::id(),
+            main_window_visible,
+            tray_active: app.tray_by_id(tray::TRAY_ID).is_some(),
+            close_to_tray: settings.close_to_tray,
+            updated_at: Utc::now().to_rfc3339(),
+        },
+    );
+}
+
+struct ProfileInstanceLock {
+    lock_path: PathBuf,
+}
+
+impl ProfileInstanceLock {
+    fn acquire(storage: &AppStorage) -> Option<Self> {
+        let lock_path = storage.run_dir().join("gui.lock");
+        let _ = AppStorage::ensure_dirs(&storage.data_dir);
+        if let Ok(existing) = std::fs::read_to_string(&lock_path) {
+            if let Ok(pid) = existing.trim().parse::<u32>() {
+                if pid != std::process::id() && is_other_pid_alive(pid) {
+                    return None;
+                }
+            }
+        }
+        if std::fs::write(&lock_path, format!("{}\n", std::process::id())).is_ok() {
+            Some(Self { lock_path })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ProfileInstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+fn is_other_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut exit_code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut exit_code).is_ok();
+            let _ = CloseHandle(handle);
+            ok && exit_code == STILL_ACTIVE
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(initial_cli_action: Option<CliAction>) {
-    let app_state = AppState::new(initial_cli_action);
+    run_with_storage(AppStorage::detect(), initial_cli_action);
+}
 
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+pub fn run_with_storage(storage: AppStorage, initial_cli_action: Option<CliAction>) {
+    let custom_profile = storage.custom_profile;
+    let _profile_lock = if custom_profile {
+        match ProfileInstanceLock::acquire(&storage) {
+            Some(lock) => Some(lock),
+            None => {
+                tracing::warn!(
+                    profile = %storage.data_dir.display(),
+                    "another Unbind GUI instance is already running for this profile"
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let watcher_stop = Arc::new(AtomicBool::new(false));
+    let watcher_stop_for_setup = Arc::clone(&watcher_stop);
+    let app_state = AppState::with_storage(storage, initial_cli_action);
+
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    if !custom_profile {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             tray::show_main_window(app);
             if let Some(action) = parse_cli_action(&argv) {
                 if let Some(state) = app.try_state::<AppState>() {
@@ -139,9 +250,12 @@ pub fn run(initial_cli_action: Option<CliAction>) {
                 }
                 let _ = app.emit("cli://action", action);
             }
-        }))
+        }));
+    }
+
+    let app = builder
         .manage(app_state)
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(target_os = "windows")]
                 {
@@ -156,6 +270,37 @@ pub fn run(initial_cli_action: Option<CliAction>) {
                 }
             }
             tray::setup_tray(app)?;
+
+            if let Some(state) = app.try_state::<AppState>() {
+                update_gui_runtime_state(app.handle(), &state);
+            }
+
+            // Watch `settings.json` for external CLI/MCP mutations so the running GUI refreshes live.
+            let watch_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut last_mtime = watch_handle
+                    .try_state::<AppState>()
+                    .and_then(|s| std::fs::metadata(s.current_storage().settings_file()).ok())
+                    .and_then(|m| m.modified().ok());
+                while !watcher_stop_for_setup.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let Some(state) = watch_handle.try_state::<AppState>() else {
+                        break;
+                    };
+                    let storage = state.current_storage();
+                    let cur_mtime = std::fs::metadata(storage.settings_file())
+                        .ok()
+                        .and_then(|m| m.modified().ok());
+                    if cur_mtime.is_some() && cur_mtime != last_mtime {
+                        last_mtime = cur_mtime;
+                        if let Ok(updated) = storage.load_settings_checked() {
+                            let _ = watch_handle.emit("settings://changed", &updated);
+                            tray::update_tray_tooltip(&watch_handle);
+                            update_gui_runtime_state(&watch_handle, &state);
+                        }
+                    }
+                }
+            });
 
             // Clean up any leftover `.old` executable or expired updater temp artifacts asynchronously.
             std::thread::spawn(|| {
@@ -186,6 +331,9 @@ pub fn run(initial_cli_action: Option<CliAction>) {
                     api.prevent_close();
                     let _ = window.hide();
                     tray::update_tray_tooltip(window.app_handle());
+                    if let Some(state) = window.try_state::<AppState>() {
+                        update_gui_runtime_state(window.app_handle(), &state);
+                    }
                 } else {
                     window.app_handle().exit(0);
                 }
@@ -269,11 +417,13 @@ pub fn run(initial_cli_action: Option<CliAction>) {
         .build(tauri::generate_context!())
         .expect("error while building Unbind");
 
-    app.run(|app_handle, event| match event {
+    app.run(move |app_handle, event| match event {
         RunEvent::Exit => {
+            watcher_stop.store(true, Ordering::Relaxed);
             unbind_core::ipc::worker_etw_manager().stop_all_sessions();
             unbind_core::ipc::worker_uninstall_manager().detach_all();
             if let Some(state) = app_handle.try_state::<AppState>() {
+                clear_gui_runtime_state(&state.current_storage());
                 state.uninstall_sessions.detach_all();
                 state.elevation.shutdown();
             }
