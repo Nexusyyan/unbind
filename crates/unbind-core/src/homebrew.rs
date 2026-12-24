@@ -1,8 +1,15 @@
 use crate::models::{
     CoreError, CoreResult, InstalledApp, WingetCheckResult, WingetUpdateInfo, WingetUpgradeResult,
 };
+use crate::process_util::run_command_with_timeout;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+
+const BREW_WHICH_TIMEOUT: Duration = Duration::from_secs(5);
+const BREW_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+const BREW_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const BREW_UPGRADE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Resolve the `brew` binary across Apple Silicon (`/opt/homebrew/bin/brew`),
 /// Intel macOS (`/usr/local/bin/brew`), or `PATH` (macOS GUI `.app` bundles do not
@@ -17,7 +24,9 @@ pub fn find_brew_executable() -> Option<PathBuf> {
 
     #[cfg(not(windows))]
     {
-        if let Ok(out) = Command::new("/usr/bin/which").arg("brew").output() {
+        let mut cmd = Command::new("/usr/bin/which");
+        cmd.arg("brew");
+        if let Ok(out) = run_command_with_timeout(&mut cmd, BREW_WHICH_TIMEOUT) {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !s.is_empty() {
@@ -47,12 +56,11 @@ pub fn check_homebrew_updates(installed_apps: &[InstalledApp]) -> WingetCheckRes
 
     let brew_version = detect_brew_version(&brew_bin).unwrap_or_else(|| "Homebrew".to_string());
 
-    let output = match Command::new(&brew_bin)
-        .args(["outdated", "--cask", "--json=v2"])
+    let mut cmd = Command::new(&brew_bin);
+    cmd.args(["outdated", "--cask", "--json=v2"])
         .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-        .env("HOMEBREW_NO_ENV_HINTS", "1")
-        .output()
-    {
+        .env("HOMEBREW_NO_ENV_HINTS", "1");
+    let output = match run_command_with_timeout(&mut cmd, BREW_CHECK_TIMEOUT) {
         Ok(o) => o,
         Err(e) => {
             return WingetCheckResult {
@@ -91,12 +99,11 @@ pub fn check_homebrew_updates(installed_apps: &[InstalledApp]) -> WingetCheckRes
 }
 
 fn detect_brew_version(brew_bin: &Path) -> Option<String> {
-    let out = Command::new(brew_bin)
-        .arg("--version")
+    let mut cmd = Command::new(brew_bin);
+    cmd.arg("--version")
         .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-        .env("HOMEBREW_NO_ENV_HINTS", "1")
-        .output()
-        .ok()?;
+        .env("HOMEBREW_NO_ENV_HINTS", "1");
+    let out = run_command_with_timeout(&mut cmd, BREW_VERSION_TIMEOUT).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -242,12 +249,12 @@ pub fn run_homebrew_upgrade(package_id: &str, app_name: &str) -> CoreResult<Wing
         CoreError::NotFound("Homebrew CLI (brew) was not found on this Mac".to_string())
     })?;
 
-    let output = Command::new(&brew_bin)
-        .args(["upgrade", "--cask", clean_id])
+    let mut cmd = Command::new(&brew_bin);
+    cmd.args(["upgrade", "--cask", clean_id])
         .env("HOMEBREW_NO_AUTO_UPDATE", "1")
         .env("HOMEBREW_NO_ENV_HINTS", "1")
-        .env("NONINTERACTIVE", "1")
-        .output()?;
+        .env("NONINTERACTIVE", "1");
+    let output = run_command_with_timeout(&mut cmd, BREW_UPGRADE_TIMEOUT)?;
 
     let exit_code = output.status.code();
     let stdout = String::from_utf8_lossy(&output.stdout);

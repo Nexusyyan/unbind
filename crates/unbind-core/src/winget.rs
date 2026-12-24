@@ -1,7 +1,13 @@
 use crate::models::{
     CoreError, CoreResult, InstalledApp, WingetCheckResult, WingetUpdateInfo, WingetUpgradeResult,
 };
+use crate::process_util::run_command_with_timeout;
 use std::process::Command;
+use std::time::Duration;
+
+const WINGET_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+const WINGET_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const WINGET_UPGRADE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -33,7 +39,7 @@ pub fn check_winget_updates(installed_apps: &[InstalledApp]) -> WingetCheckResul
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = match cmd.output() {
+    let output = match run_command_with_timeout(&mut cmd, WINGET_CHECK_TIMEOUT) {
         Ok(o) => o,
         Err(e) => {
             return WingetCheckResult {
@@ -63,7 +69,7 @@ fn detect_winget_version() -> Option<String> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd.output().ok()?;
+    let output = run_command_with_timeout(&mut cmd, WINGET_VERSION_TIMEOUT).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -363,7 +369,7 @@ pub fn run_winget_upgrade(package_id: &str, app_name: &str) -> CoreResult<Winget
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd.output()?;
+    let output = run_command_with_timeout(&mut cmd, WINGET_UPGRADE_TIMEOUT)?;
     let exit_code = output.status.code();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

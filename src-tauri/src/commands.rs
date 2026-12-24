@@ -52,7 +52,7 @@ use unbind_core::portable_apps::{
 use unbind_core::safety::{
     create_system_restore_point, delete_backup_file, is_process_elevated, list_backups,
     preview_registry_backup as core_preview_backup, reg_backup_requires_elevation,
-    restore_registry_backup as core_restore_backup,
+    restore_registry_backup_contained as core_restore_backup_contained,
 };
 use unbind_core::shell_ext::{
     get_shell_integration_status as core_shell_status,
@@ -106,13 +106,18 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(initial_cli_action: Option<CliAction>) -> Self {
+        Self::with_storage(AppStorage::detect(), initial_cli_action)
+    }
+
+    pub fn with_storage(storage: AppStorage, initial_cli_action: Option<CliAction>) -> Self {
+        let run_dir = storage.run_dir();
         Self {
-            storage: Mutex::new(AppStorage::detect()),
+            storage: Mutex::new(storage),
             apps_cache: Arc::new(Mutex::new(Vec::new())),
             portable_cache: Arc::new(Mutex::new(Vec::new())),
             icon_cache: IconCache::new(),
             tracker: TrackerManager::new(),
-            elevation: Arc::new(ElevationBridge::new()),
+            elevation: Arc::new(ElevationBridge::with_run_dir(run_dir)),
             uninstall_sessions: Arc::new(UninstallSessionManager::new()),
             uninstall_session_meta: Arc::new(Mutex::new(HashMap::new())),
             size_scan_gen: Arc::new(AtomicU64::new(0)),
@@ -167,8 +172,14 @@ pub fn save_settings(
         merged.window_bounds = storage.load_settings().window_bounds;
     }
     let updated = storage.save_settings(&merged).map_err(|e| e.to_string())?;
+    let next_storage = if storage.custom_profile {
+        AppStorage::for_profile(PathBuf::from(&updated.data_dir))
+    } else {
+        AppStorage::for_dir(PathBuf::from(&updated.data_dir), updated.portable_mode)
+    };
+    state.elevation.set_run_dir(next_storage.run_dir());
     if let Ok(mut guard) = state.storage.lock() {
-        *guard = AppStorage::for_dir(PathBuf::from(&updated.data_dir), updated.portable_mode);
+        *guard = next_storage;
     }
     let _ = app_handle.emit("settings://changed", &updated);
     tray::update_tray_tooltip(&app_handle);
@@ -1115,17 +1126,24 @@ pub async fn restore_registry_backup(
     let needs_elev =
         reg_backup_requires_elevation(Path::new(&path), &backup_dir).map_err(|e| e.to_string())?;
 
+    let backup_dir_str = backup_dir.to_string_lossy().to_string();
     let res = if needs_elev && !is_process_elevated() {
         state
             .elevation
-            .execute(WorkerRequest::RestoreRegistryBackup { path: path.clone() })
+            .execute(WorkerRequest::RestoreRegistryBackup {
+                path: path.clone(),
+                backup_dir: backup_dir_str,
+            })
             .map(|_| ())
     } else {
-        match core_restore_backup(Path::new(&path)) {
+        match core_restore_backup_contained(Path::new(&path), &backup_dir) {
             Ok(()) => Ok(()),
             Err(CoreError::ElevationRequired(_)) => state
                 .elevation
-                .execute(WorkerRequest::RestoreRegistryBackup { path: path.clone() })
+                .execute(WorkerRequest::RestoreRegistryBackup {
+                    path: path.clone(),
+                    backup_dir: backup_dir_str,
+                })
                 .map(|_| ()),
             Err(e) => Err(e),
         }

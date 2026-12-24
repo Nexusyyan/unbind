@@ -8,6 +8,7 @@ pub mod ipc;
 pub mod models;
 pub mod portable;
 pub mod portable_apps;
+pub mod process_util;
 pub mod safety;
 pub mod shell_ext;
 pub mod startup;

@@ -112,7 +112,9 @@ pub(crate) fn persist_window_bounds(window: &tauri::Window, state: &AppState) {
         }
     }
 
-    let _ = storage.save_settings(&settings);
+    if let Err(err) = storage.save_settings(&settings) {
+        tracing::warn!(error = %err, "failed to persist window bounds");
+    }
 }
 
 pub(crate) fn persist_main_window_bounds(app: &tauri::AppHandle, state: &AppState) {

@@ -1892,10 +1892,25 @@ pub fn list_backups(backup_dir: &Path) -> Vec<BackupEntry> {
     results
 }
 
-fn ensure_backup_path_contained(path: &Path, backup_dir: &Path) -> CoreResult<PathBuf> {
+pub fn ensure_backup_path_contained(path: &Path, backup_dir: &Path) -> CoreResult<PathBuf> {
     if !is_supported_backup_file(path) {
         return Err(CoreError::InvalidInput(
             "Only .reg and .plist.json backup files are permitted".to_string(),
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CoreError::SafetyBlocked(
+            "Backup file path must not contain parent directory traversal".to_string(),
+        ));
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| CoreError::NotFound(format!("Backup file not found: {}", path.display())))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CoreError::SafetyBlocked(
+            "Backup file must be a regular file and not a symlink".to_string(),
         ));
     }
     let canon_dir = fs::canonicalize(backup_dir)
@@ -1908,6 +1923,13 @@ fn ensure_backup_path_contained(path: &Path, backup_dir: &Path) -> CoreResult<Pa
         ));
     }
     Ok(canon_file)
+}
+
+/// Restore a backup only after verifying strict containment inside `backup_dir`.
+/// Enforces defense-in-depth inside both the main host and the elevated worker process.
+pub fn restore_registry_backup_contained(path: &Path, backup_dir: &Path) -> CoreResult<()> {
+    let valid_path = ensure_backup_path_contained(path, backup_dir)?;
+    restore_registry_backup(&valid_path)
 }
 
 fn decode_reg_file_text(bytes: &[u8]) -> String {
@@ -2043,11 +2065,12 @@ pub fn restore_registry_backup(path: &Path) -> CoreResult<()> {
         ));
     }
 
-    let out = std::process::Command::new("reg.exe")
-        .arg("import")
-        .arg(path)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+    let mut cmd = std::process::Command::new("reg.exe");
+    cmd.arg("import").arg(path).creation_flags(CREATE_NO_WINDOW);
+    let out = crate::process_util::run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(60),
+    )?;
 
     if out.status.success() {
         Ok(())
@@ -2116,6 +2139,22 @@ pub fn restore_registry_backup(path: &Path) -> CoreResult<()> {
                 entry.original_path
             )));
         }
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::SafetyBlocked(format!(
+                    "Symlink target cannot be overwritten by restore: {}",
+                    entry.original_path
+                )));
+            }
+        }
+        if let Some(resolved_target) = resolve_target_with_existing_ancestor(&target) {
+            if is_protected_path(&resolved_target) {
+                return Err(CoreError::SafetyBlocked(format!(
+                    "Restore target resolves into a protected path: {}",
+                    entry.original_path
+                )));
+            }
+        }
 
         let raw_bytes = base64::engine::general_purpose::STANDARD
             .decode(&entry.content_base64)
@@ -2178,6 +2217,24 @@ pub fn restore_registry_backup(path: &Path) -> CoreResult<()> {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn restore_registry_backup(_path: &Path) -> CoreResult<()> {
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_target_with_existing_ancestor(target: &Path) -> Option<PathBuf> {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = target;
+    loop {
+        if cursor.exists() {
+            let mut resolved = fs::canonicalize(cursor).ok()?;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        let name = cursor.file_name()?.to_os_string();
+        suffix.push(name);
+        cursor = cursor.parent()?;
+    }
 }
 
 /// Safely delete a `.reg` or `.plist.json` backup file located inside `backup_dir`.
@@ -2701,5 +2758,97 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.kind == RegistryBackupIssueKind::ValueEnumFailed));
+    }
+
+    #[test]
+    fn test_backup_path_containment_rejects_traversal_and_escape() {
+        let root = tempdir().unwrap();
+        let backup_dir = root.path().join("backups");
+        let outside_dir = root.path().join("outside");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_file = outside_dir.join("escaped.plist.json");
+        fs::write(&outside_file, "{}").unwrap();
+
+        // Direct escape outside backup_dir must fail.
+        assert!(ensure_backup_path_contained(&outside_file, &backup_dir).is_err());
+
+        // Parent directory traversal (`..`) must fail even if it lands inside backup_dir.
+        let inside_file = backup_dir.join("legit.plist.json");
+        fs::write(&inside_file, "{}").unwrap();
+        let traversal = backup_dir.join("..").join("backups").join("legit.plist.json");
+        assert!(ensure_backup_path_contained(&traversal, &backup_dir).is_err());
+
+        // Regular file directly inside backup_dir succeeds.
+        assert!(ensure_backup_path_contained(&inside_file, &backup_dir).is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_escape = backup_dir.join("evil.plist.json");
+            symlink(&outside_file, &link_escape).unwrap();
+            assert!(ensure_backup_path_contained(&link_escape, &backup_dir).is_err());
+            assert!(restore_registry_backup_contained(&link_escape, &backup_dir).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_plist_restore_rejects_symlink_and_parent_traversal_targets() {
+        use base64::Engine as _;
+
+        let root = tempdir().unwrap();
+        let backup_dir = root.path().join("backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+
+        let mut dict = plist::Dictionary::new();
+        dict.insert("k".to_string(), plist::Value::String("v".to_string()));
+        let mut plist_bytes = Vec::new();
+        plist::Value::Dictionary(dict)
+            .to_writer_xml(&mut plist_bytes)
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&plist_bytes);
+
+        // 1. Target containing `..` must be blocked.
+        let traversal_backup = backup_dir.join("bad_traversal.plist.json");
+        let bad_bundle = PlistBackupBundle {
+            format_version: 1,
+            app_name: "Test".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            entries: vec![PlistBackupRecord {
+                original_path: format!("{}/../escape.plist", root.path().display()),
+                kind: "preferencePlist".to_string(),
+                content_base64: b64.clone(),
+                xml_preview: String::new(),
+            }],
+        };
+        fs::write(&traversal_backup, serde_json::to_string(&bad_bundle).unwrap()).unwrap();
+        assert!(restore_registry_backup_contained(&traversal_backup, &backup_dir).is_err());
+
+        // 2. Target that is itself a symlink must be blocked.
+        let real_target = root.path().join("real.plist");
+        fs::write(&real_target, b"original").unwrap();
+        let symlink_target = root.path().join("link.plist");
+        std::os::unix::fs::symlink(&real_target, &symlink_target).unwrap();
+        let symlink_backup = backup_dir.join("bad_symlink.plist.json");
+        let symlink_bundle = PlistBackupBundle {
+            format_version: 1,
+            app_name: "Test".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            entries: vec![PlistBackupRecord {
+                original_path: symlink_target.to_string_lossy().to_string(),
+                kind: "preferencePlist".to_string(),
+                content_base64: b64,
+                xml_preview: String::new(),
+            }],
+        };
+        fs::write(
+            &symlink_backup,
+            serde_json::to_string(&symlink_bundle).unwrap(),
+        )
+        .unwrap();
+        assert!(restore_registry_backup_contained(&symlink_backup, &backup_dir).is_err());
+        assert_eq!(fs::read(&real_target).unwrap(), b"original");
     }
 }

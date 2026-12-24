@@ -5,7 +5,8 @@ use crate::models::{
     DevCacheCleanReport, DevCacheCleanTarget, InstalledApp, LeftoverItem, StartupItem,
 };
 use crate::safety::{
-    create_system_restore_point, delete_fs_item, normalize_fs_path, restore_registry_backup,
+    create_system_restore_point, delete_fs_item, normalize_fs_path,
+    restore_registry_backup_contained,
 };
 use crate::startup::{delete_startup_item, set_startup_enabled};
 use crate::uninstaller::{execute_cleanup, run_native_uninstaller, UninstallSessionManager};
@@ -76,6 +77,8 @@ pub enum WorkerRequest {
     },
     RestoreRegistryBackup {
         path: String,
+        #[serde(default)]
+        backup_dir: String,
     },
     StartEtwTrack {
         session_id: String,
@@ -197,8 +200,14 @@ pub fn dispatch_worker_request(req: WorkerRequest) -> WorkerResponse {
             remove_appx_package(&package_full_name)?;
             Ok(serde_json::json!({ "removed": true }))
         }
-        WorkerRequest::RestoreRegistryBackup { path } => {
-            restore_registry_backup(Path::new(&path))?;
+        WorkerRequest::RestoreRegistryBackup { path, backup_dir } => {
+            if backup_dir.trim().is_empty() {
+                return Err(CoreError::SafetyBlocked(
+                    "Backup restore request missing required backup_dir containment root"
+                        .to_string(),
+                ));
+            }
+            restore_registry_backup_contained(Path::new(&path), Path::new(&backup_dir))?;
             Ok(serde_json::json!({ "restored": true }))
         }
         WorkerRequest::StartEtwTrack {
@@ -583,5 +592,50 @@ mod tests {
         assert!(matches!(bye, WorkerResponse::Ok(_)));
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_worker_restore_backup_enforces_containment() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_backup = outside.join("rogue.plist.json");
+        std::fs::write(&outside_backup, "{}").unwrap();
+
+        // Missing backup_dir must be rejected.
+        let missing_dir = dispatch_worker_request(WorkerRequest::RestoreRegistryBackup {
+            path: outside_backup.to_string_lossy().to_string(),
+            backup_dir: String::new(),
+        });
+        assert!(matches!(missing_dir, WorkerResponse::Err(_)));
+
+        // Path escaping backup_dir must be rejected.
+        let escaped = dispatch_worker_request(WorkerRequest::RestoreRegistryBackup {
+            path: outside_backup.to_string_lossy().to_string(),
+            backup_dir: backups.to_string_lossy().to_string(),
+        });
+        assert!(matches!(escaped, WorkerResponse::Err(_)));
+
+        // Parent traversal path must be rejected.
+        let traversal = backups.join("..").join("outside").join("rogue.plist.json");
+        let traversed = dispatch_worker_request(WorkerRequest::RestoreRegistryBackup {
+            path: traversal.to_string_lossy().to_string(),
+            backup_dir: backups.to_string_lossy().to_string(),
+        });
+        assert!(matches!(traversed, WorkerResponse::Err(_)));
+
+        #[cfg(unix)]
+        {
+            let link_path = backups.join("escape-link.plist.json");
+            std::os::unix::fs::symlink(&outside_backup, &link_path).unwrap();
+            let linked = dispatch_worker_request(WorkerRequest::RestoreRegistryBackup {
+                path: link_path.to_string_lossy().to_string(),
+                backup_dir: backups.to_string_lossy().to_string(),
+            });
+            assert!(matches!(linked, WorkerResponse::Err(_)));
+        }
     }
 }
