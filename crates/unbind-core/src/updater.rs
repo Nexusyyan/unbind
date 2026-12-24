@@ -31,8 +31,18 @@ const MAX_EXE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 #[cfg(target_os = "macos")]
 const MAX_MACOS_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(target_os = "macos")]
+const MAX_MACOS_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const MAX_TAR_ENTRIES: usize = 2_048;
+#[cfg(target_os = "macos")]
 const MIN_MACHO_EXE_BYTES: u64 = 64 * 1024;
 const MIN_PE_EXE_BYTES: u64 = 128 * 1024;
+const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+const PE32_PLUS_OPTIONAL_MAGIC: u16 = 0x020B;
+#[cfg(any(windows, target_os = "macos"))]
+const HTTP_404_SENTINEL: &str = "HTTP_404";
 const MAX_NOTES_CHARS: usize = 4000;
 #[cfg(any(windows, target_os = "macos"))]
 const MAX_REDIRECTS: usize = 6;
@@ -120,16 +130,144 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
-/// Strictly verify that a release or asset URL belongs to the official GitHub repository.
-pub fn is_safe_release_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed == ALLOWED_RELEASE_URL_PREFIX {
-        return true;
+/// Strictly verify that a release or asset URL belongs to the official GitHub repository
+/// using `url::Url`, rejecting embedded credentials, control characters, and shell metacharacters.
+pub fn is_safe_release_url(url_str: &str) -> bool {
+    let trimmed = url_str.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '&' | '|' | ';' | '<' | '>' | '`' | '$' | '(' | ')' | '"' | '\'' | '\\'
+                )
+        })
+    {
+        return false;
     }
-    let Some(rest) = trimmed.strip_prefix(ALLOWED_RELEASE_URL_PREFIX) else {
+    let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
     };
-    rest.starts_with('/')
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let path = parsed.path();
+    let expected_root = format!("/{}", GITHUB_REPO);
+    let expected_prefix = format!("/{}/", GITHUB_REPO);
+    if path != expected_root && !path.starts_with(&expected_prefix) {
+        return false;
+    }
+    if parsed
+        .path_segments()
+        .map(|mut segs| segs.any(|s| s == "." || s == ".."))
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    true
+}
+
+/// Open a GitHub release URL in the default browser after strictly verifying the repository allowlist.
+pub fn open_release_url(url_str: &str) -> CoreResult<()> {
+    if !is_safe_release_url(url_str) {
+        return Err(CoreError::SafetyBlocked(format!(
+            "Blocked non-official release URL (must start with {})",
+            ALLOWED_RELEASE_URL_PREFIX
+        )));
+    }
+    crate::discovery::open_url(url_str)
+}
+
+/// Returns true if a binary path is executing inside macOS Gatekeeper App Translocation.
+pub fn is_macos_translocated_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("/apptranslocation/")
+}
+
+/// Evaluate macOS in-app self-update preflight conditions (App Translocation and read-only volumes).
+pub fn detect_macos_update_preflight_for_path(exe_path: &Path) -> (bool, Option<String>) {
+    if is_macos_translocated_path(exe_path) {
+        return (false, Some("app_translocated".to_string()));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let probe_path = find_enclosing_app_bundle(exe_path).unwrap_or_else(|| exe_path.to_path_buf());
+        if is_path_on_readonly_mount(&probe_path) {
+            return (false, Some("readonly_volume".to_string()));
+        }
+    }
+
+    (true, None)
+}
+
+#[cfg(target_os = "macos")]
+fn is_path_on_readonly_mount(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let target = if path.exists() {
+        path
+    } else if let Some(parent) = path.parent() {
+        parent
+    } else {
+        return false;
+    };
+    let Ok(c_path) = CString::new(target.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        if libc::statfs(c_path.as_ptr(), &mut st) == 0 {
+            return (st.f_flags & libc::MNT_RDONLY as u32) != 0;
+        }
+    }
+    false
+}
+
+/// Return current-process in-app self-update preflight status (`(supported, blocked_reason)`).
+pub fn detect_current_in_app_update_preflight() -> (bool, Option<String>) {
+    #[cfg(target_os = "macos")]
+    {
+        match std::env::current_exe() {
+            Ok(exe) => detect_macos_update_preflight_for_path(&exe),
+            Err(_) => (true, None),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (true, None)
+    }
+}
+
+/// Construct a clean `UpdateCheckResult` when GitHub Releases returns HTTP 404 (no published release yet).
+pub fn build_no_release_yet_result(current_version: &str) -> UpdateCheckResult {
+    let clean = current_version.trim().trim_start_matches(['v', 'V']).to_string();
+    let (in_app_update_supported, in_app_update_blocked_reason) =
+        detect_current_in_app_update_preflight();
+    UpdateCheckResult {
+        current_version: current_version.to_string(),
+        latest_version: clean.clone(),
+        latest_tag: format!("v{}", clean),
+        has_update: false,
+        no_release_yet: true,
+        in_app_update_supported,
+        in_app_update_blocked_reason,
+        release_url: RELEASES_FALLBACK_URL.to_string(),
+        published_at: String::new(),
+        notes_preview: String::new(),
+        exe_asset_name: None,
+        exe_asset_url: None,
+        exe_asset_size: None,
+        checksums_url: None,
+    }
 }
 
 /// Verify that a redirected HTTPS host is an official GitHub or GitHub release-asset CDN host.
@@ -296,6 +434,9 @@ pub fn parse_github_release_json_for_target(
         latest_version: latest_clean,
         latest_tag,
         has_update,
+        no_release_yet: false,
+        in_app_update_supported: true,
+        in_app_update_blocked_reason: None,
         release_url,
         published_at,
         notes_preview,
@@ -403,8 +544,22 @@ pub fn compute_file_sha256(path: &Path) -> CoreResult<String> {
     Ok(hex)
 }
 
-/// Verify that a staged executable has valid Windows PE (`MZ` + `PE\0\0`) headers and sane size.
+/// Verify that a staged executable has valid Windows PE (`MZ` + `PE\0\0`) headers, sane size,
+/// and a COFF machine architecture matching the host architecture on Windows.
 pub fn verify_pe_executable(path: &Path) -> CoreResult<u64> {
+    #[cfg(windows)]
+    {
+        verify_pe_executable_for_arch(path, Some(std::env::consts::ARCH))
+    }
+    #[cfg(not(windows))]
+    {
+        verify_pe_executable_for_arch(path, None)
+    }
+}
+
+/// Verify a Windows PE executable and optionally require an exact target CPU architecture
+/// (`"x86_64"`, `"aarch64"`, or `"x86"`), including PE32+ (`0x020B`) validation for 64-bit targets.
+pub fn verify_pe_executable_for_arch(path: &Path, expected_arch: Option<&str>) -> CoreResult<u64> {
     let meta = fs::metadata(path)?;
     let size = meta.len();
     if size < MIN_PE_EXE_BYTES {
@@ -435,22 +590,173 @@ pub fn verify_pe_executable(path: &Path) -> CoreResult<u64> {
         dos_header[62],
         dos_header[63],
     ]) as u64;
-    if pe_offset < 64 || pe_offset + 4 > size {
+    if pe_offset < 64 || pe_offset + 26 > size {
         return Err(CoreError::SafetyBlocked(
             "Downloaded executable has an invalid PE header offset".to_string(),
         ));
     }
 
     file.seek(SeekFrom::Start(pe_offset))?;
-    let mut pe_sig = [0u8; 4];
-    file.read_exact(&mut pe_sig)?;
-    if &pe_sig != b"PE\0\0" {
+    let mut pe_hdr = [0u8; 26];
+    file.read_exact(&mut pe_hdr)?;
+    if &pe_hdr[0..4] != b"PE\0\0" {
         return Err(CoreError::SafetyBlocked(
             "Downloaded file is missing the PE signature".to_string(),
         ));
     }
 
+    let machine = u16::from_le_bytes([pe_hdr[4], pe_hdr[5]]);
+    let opt_magic = u16::from_le_bytes([pe_hdr[24], pe_hdr[25]]);
+    let detected_arch = match machine {
+        IMAGE_FILE_MACHINE_AMD64 => "x86_64",
+        IMAGE_FILE_MACHINE_ARM64 => "aarch64",
+        IMAGE_FILE_MACHINE_I386 => "x86",
+        other => {
+            return Err(CoreError::SafetyBlocked(format!(
+                "Downloaded PE executable has unsupported machine architecture: 0x{:04X}",
+                other
+            )));
+        }
+    };
+
+    if matches!(detected_arch, "x86_64" | "aarch64") && opt_magic != PE32_PLUS_OPTIONAL_MAGIC {
+        return Err(CoreError::SafetyBlocked(format!(
+            "Downloaded 64-bit PE executable has unexpected optional header magic: 0x{:04X}",
+            opt_magic
+        )));
+    }
+
+    if let Some(want_arch) = expected_arch {
+        if detected_arch != want_arch {
+            return Err(CoreError::SafetyBlocked(format!(
+                "Downloaded PE architecture mismatch: expected '{}', got '{}'",
+                want_arch, detected_arch
+            )));
+        }
+    }
+
     Ok(size)
+}
+
+/// Safely extract a `.tar.gz` archive into `extract_dir` while enforcing strict entry-count and
+/// total decompressed-byte caps, blocking path traversal (`..` / absolute paths), and rejecting
+/// symlinks, hardlinks, and special filesystem entries.
+pub fn extract_tar_gz_safely(
+    archive_path: &Path,
+    extract_dir: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> CoreResult<()> {
+    let file = File::open(archive_path)?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+
+    fs::create_dir_all(extract_dir)?;
+    let canon_root = fs::canonicalize(extract_dir)?;
+
+    let mut entry_count: usize = 0;
+    let mut total_unpacked: u64 = 0;
+
+    let entries = archive.entries().map_err(|e| {
+        CoreError::SafetyBlocked(format!("Downloaded update archive is unreadable: {}", e))
+    })?;
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| {
+            CoreError::SafetyBlocked(format!("Corrupt entry inside update archive: {}", e))
+        })?;
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(CoreError::SafetyBlocked(format!(
+                "Archive exceeds maximum allowed entry count ({})",
+                max_entries
+            )));
+        }
+
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(CoreError::SafetyBlocked(
+                "Blocked symlink or hardlink inside update archive".to_string(),
+            ));
+        }
+        if !entry_type.is_file() && !entry_type.is_dir() {
+            return Err(CoreError::SafetyBlocked(format!(
+                "Blocked unsupported tar entry type: {:?}",
+                entry_type
+            )));
+        }
+
+        let rel_path = entry
+            .path()
+            .map_err(|e| CoreError::SafetyBlocked(format!("Invalid tar entry path: {}", e)))?
+            .into_owned();
+        let mut clean_rel = PathBuf::new();
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::Normal(part) => clean_rel.push(part),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(CoreError::SafetyBlocked(format!(
+                        "Blocked unsafe tar entry path: {}",
+                        rel_path.display()
+                    )));
+                }
+            }
+        }
+        if clean_rel.as_os_str().is_empty() {
+            continue;
+        }
+
+        let dest = canon_root.join(&clean_rel);
+        if !dest.starts_with(&canon_root) {
+            return Err(CoreError::SafetyBlocked(format!(
+                "Tar entry escapes extraction root: {}",
+                rel_path.display()
+            )));
+        }
+
+        if entry_type.is_dir() {
+            fs::create_dir_all(&dest)?;
+            continue;
+        }
+
+        let declared_size = entry.header().size().unwrap_or(0);
+        if total_unpacked.saturating_add(declared_size) > max_total_bytes {
+            return Err(CoreError::SafetyBlocked(format!(
+                "Archive exceeds maximum unpacked byte limit ({} bytes)",
+                max_total_bytes
+            )));
+        }
+
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let remaining = max_total_bytes.saturating_sub(total_unpacked);
+        let mut out_file = File::create(&dest)?;
+        let mut limited = (&mut entry).take(remaining.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut out_file)?;
+        if copied > remaining {
+            drop(out_file);
+            let _ = fs::remove_file(&dest);
+            return Err(CoreError::SafetyBlocked(format!(
+                "Archive stream exceeded maximum unpacked byte limit ({} bytes)",
+                max_total_bytes
+            )));
+        }
+        total_unpacked = total_unpacked.saturating_add(copied);
+
+        #[cfg(unix)]
+        if let Ok(mode) = entry.header().mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let sanitized = (mode & 0o777) | 0o600;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(sanitized));
+        }
+    }
+
+    Ok(())
 }
 
 /// Base directory inside `%TEMP%` used for update staging, helper copies, plans, and outcomes.
@@ -577,6 +883,18 @@ pub fn apply_staged_binary_swap(
     target_exe: &Path,
     expected_sha256: &str,
 ) -> CoreResult<()> {
+    apply_staged_binary_swap_with_hook(staged_exe, target_exe, expected_sha256, || Ok(()))
+}
+
+fn apply_staged_binary_swap_with_hook<F>(
+    staged_exe: &Path,
+    target_exe: &Path,
+    expected_sha256: &str,
+    before_final_rename: F,
+) -> CoreResult<()>
+where
+    F: FnOnce() -> std::io::Result<()>,
+{
     if !staged_exe.exists() {
         return Err(CoreError::NotFound(format!(
             "Staged update executable not found: {}",
@@ -644,7 +962,8 @@ pub fn apply_staged_binary_swap(
     }
 
     // Move the verified new executable into place; roll back immediately if this fails.
-    if let Err(e) = fs::rename(&temp_new, target_exe) {
+    let swap_res = before_final_rename().and_then(|()| fs::rename(&temp_new, target_exe));
+    if let Err(e) = swap_res {
         let _ = fs::rename(&backup_exe, target_exe);
         let _ = fs::remove_file(&temp_new);
         return Err(CoreError::Io(e));
@@ -666,10 +985,30 @@ pub fn find_enclosing_app_bundle(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Check whether a Mach-O architecture is runnable on `host_arch`.
+pub fn macho_arch_matches_host(binary_arch: crate::models::Arch, host_arch: &str) -> bool {
+    use crate::models::Arch;
+    match host_arch {
+        "aarch64" | "arm64" => matches!(binary_arch, Arch::Arm64 | Arch::Universal),
+        "x86_64" => matches!(binary_arch, Arch::X64 | Arch::Universal),
+        _ => binary_arch != Arch::Neutral,
+    }
+}
+
 /// Verify that a staged macOS `.app` bundle contains a valid `Contents/Info.plist` with
-/// `CFBundleIdentifier == "com.unbind.desktop"` and a valid Mach-O main executable.
+/// `CFBundleIdentifier == "com.unbind.desktop"`, a host-compatible Mach-O executable, and a valid
+/// code signature (`codesign --verify --deep --strict`).
 #[cfg(target_os = "macos")]
 pub fn verify_macos_app_bundle(app_bundle: &Path) -> CoreResult<u64> {
+    verify_macos_app_bundle_for_arch(app_bundle, std::env::consts::ARCH, true)
+}
+
+#[cfg(target_os = "macos")]
+pub fn verify_macos_app_bundle_for_arch(
+    app_bundle: &Path,
+    host_arch: &str,
+    require_codesign: bool,
+) -> CoreResult<u64> {
     if !app_bundle.is_dir() {
         return Err(CoreError::SafetyBlocked(format!(
             "Staged macOS update bundle is not a directory: {}",
@@ -736,10 +1075,31 @@ pub fn verify_macos_app_bundle(app_bundle: &Path) -> CoreResult<u64> {
     }
 
     let arch = crate::discovery::macos::parse_macho_arch(&exe_path);
-    if arch == crate::models::Arch::Neutral {
-        return Err(CoreError::SafetyBlocked(
-            "Staged macOS executable is not a valid Mach-O binary".to_string(),
-        ));
+    if !macho_arch_matches_host(arch, host_arch) {
+        return Err(CoreError::SafetyBlocked(format!(
+            "Staged macOS executable architecture ({:?}) does not match host ({})",
+            arch, host_arch
+        )));
+    }
+
+    if require_codesign {
+        let mut cmd = std::process::Command::new("/usr/bin/codesign");
+        cmd.args(["--verify", "--deep", "--strict"]).arg(app_bundle);
+        let out = crate::process_util::run_command_with_timeout(&mut cmd, Duration::from_secs(30))
+            .map_err(|e| {
+                CoreError::SafetyBlocked(format!("Failed running codesign verification: {}", e))
+            })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(CoreError::SafetyBlocked(format!(
+                "Staged macOS bundle failed codesign verification: {}",
+                if stderr.is_empty() {
+                    "invalid signature".to_string()
+                } else {
+                    stderr
+                }
+            )));
+        }
     }
 
     Ok(size)
@@ -750,6 +1110,19 @@ pub fn verify_macos_app_bundle(app_bundle: &Path) -> CoreResult<u64> {
 /// new `Unbind.app` with automatic rollback on failure, and clears `com.apple.quarantine`.
 #[cfg(target_os = "macos")]
 pub fn apply_staged_macos_app_swap(staged_app: &Path, target_app: &Path) -> CoreResult<()> {
+    apply_staged_macos_app_swap_with_options(staged_app, target_app, true, || Ok(()))
+}
+
+#[cfg(target_os = "macos")]
+fn apply_staged_macos_app_swap_with_options<F>(
+    staged_app: &Path,
+    target_app: &Path,
+    require_codesign: bool,
+    before_final_rename: F,
+) -> CoreResult<()>
+where
+    F: FnOnce() -> std::io::Result<()>,
+{
     if !staged_app.is_dir() {
         return Err(CoreError::NotFound(format!(
             "Staged macOS app bundle not found: {}",
@@ -763,7 +1136,7 @@ pub fn apply_staged_macos_app_swap(staged_app: &Path, target_app: &Path) -> Core
         )));
     }
 
-    verify_macos_app_bundle(staged_app)?;
+    verify_macos_app_bundle_for_arch(staged_app, std::env::consts::ARCH, require_codesign)?;
 
     let target_dir = target_app.parent().ok_or_else(|| {
         CoreError::InvalidInput("Target app bundle has no parent directory".to_string())
@@ -790,7 +1163,9 @@ pub fn apply_staged_macos_app_swap(staged_app: &Path, target_app: &Path) -> Core
         ))));
     }
 
-    if let Err(e) = verify_macos_app_bundle(&temp_new) {
+    if let Err(e) =
+        verify_macos_app_bundle_for_arch(&temp_new, std::env::consts::ARCH, require_codesign)
+    {
         let _ = fs::remove_dir_all(&temp_new);
         return Err(e);
     }
@@ -821,7 +1196,8 @@ pub fn apply_staged_macos_app_swap(staged_app: &Path, target_app: &Path) -> Core
         })));
     }
 
-    if let Err(e) = fs::rename(&temp_new, target_app) {
+    let swap_res = before_final_rename().and_then(|()| fs::rename(&temp_new, target_app));
+    if let Err(e) = swap_res {
         let _ = fs::rename(&backup_app, target_app);
         let _ = fs::remove_dir_all(&temp_new);
         return Err(CoreError::Io(e));
@@ -839,46 +1215,56 @@ pub fn apply_staged_macos_app_swap(staged_app: &Path, target_app: &Path) -> Core
 /// Check the latest published GitHub Release via Windows built-in WinHTTP.
 #[cfg(windows)]
 pub fn check_github_release(current_version: &str) -> CoreResult<UpdateCheckResult> {
-    let bytes = winhttp_get_bytes(
+    let bytes = match winhttp_get_bytes(
         LATEST_RELEASE_API_URL,
         current_version,
         true,
         MAX_JSON_RESPONSE_BYTES,
-    )?;
+    ) {
+        Ok(b) => b,
+        Err(CoreError::NotFound(ref msg)) if msg == HTTP_404_SENTINEL => {
+            return Ok(build_no_release_yet_result(current_version));
+        }
+        Err(e) => return Err(e),
+    };
     let body = String::from_utf8(bytes)
         .map_err(|e| CoreError::WinApi(format!("Invalid UTF-8 from GitHub API: {}", e)))?;
-    parse_github_release_json(current_version, &body)
+    let mut result = parse_github_release_json(current_version, &body)?;
+    let (supported, blocked_reason) = detect_current_in_app_update_preflight();
+    result.in_app_update_supported = supported;
+    result.in_app_update_blocked_reason = blocked_reason;
+    Ok(result)
 }
 
 /// Check the latest published GitHub Release on macOS via `ureq` with proxy & redirect guards.
 #[cfg(target_os = "macos")]
 pub fn check_github_release(current_version: &str) -> CoreResult<UpdateCheckResult> {
-    let bytes = macos_http_get_bytes(
+    let bytes = match macos_http_get_bytes(
         LATEST_RELEASE_API_URL,
         current_version,
         true,
         MAX_JSON_RESPONSE_BYTES,
-    )?;
+    ) {
+        Ok(b) => b,
+        Err(CoreError::NotFound(ref msg)) if msg == HTTP_404_SENTINEL => {
+            return Ok(build_no_release_yet_result(current_version));
+        }
+        Err(e) => return Err(e),
+    };
     let body = String::from_utf8(bytes)
         .map_err(|e| CoreError::WinApi(format!("Invalid UTF-8 from GitHub API: {}", e)))?;
-    parse_github_release_json(current_version, &body)
+    let mut result = parse_github_release_json(current_version, &body)?;
+    let (supported, blocked_reason) = detect_current_in_app_update_preflight();
+    result.in_app_update_supported = supported;
+    result.in_app_update_blocked_reason = blocked_reason;
+    Ok(result)
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn check_github_release(current_version: &str) -> CoreResult<UpdateCheckResult> {
-    Ok(UpdateCheckResult {
-        current_version: current_version.to_string(),
-        latest_version: current_version.to_string(),
-        latest_tag: format!("v{}", current_version.trim_start_matches(['v', 'V'])),
-        has_update: false,
-        release_url: RELEASES_FALLBACK_URL.to_string(),
-        published_at: String::new(),
-        notes_preview: String::new(),
-        exe_asset_name: None,
-        exe_asset_url: None,
-        exe_asset_size: None,
-        checksums_url: None,
-    })
+    let mut res = build_no_release_yet_result(current_version);
+    res.no_release_yet = false;
+    Ok(res)
 }
 
 /// Download the standalone release executable, verify against `SHA256SUMS.txt` and PE headers,
@@ -1142,48 +1528,14 @@ where
             )));
         }
 
-        // Guard against tar path traversal before extracting.
-        let list_out = std::process::Command::new("/usr/bin/tar")
-            .arg("-tzf")
-            .arg(&archive_path)
-            .output()?;
-        if !list_out.status.success() {
-            return Err(CoreError::SafetyBlocked(
-                "Downloaded macOS update archive is corrupt or unreadable".to_string(),
-            ));
-        }
-        let listing = String::from_utf8_lossy(&list_out.stdout);
-        for raw_entry in listing.lines() {
-            let entry = raw_entry.trim();
-            if entry.is_empty() {
-                continue;
-            }
-            if entry.starts_with('/')
-                || entry == ".."
-                || entry.starts_with("../")
-                || entry.contains("/../")
-                || entry.ends_with("/..")
-            {
-                return Err(CoreError::SafetyBlocked(format!(
-                    "Blocked unsafe tar entry path: {}",
-                    entry
-                )));
-            }
-        }
-
-        let extract_out = std::process::Command::new("/usr/bin/tar")
-            .arg("-xzf")
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&extract_dir)
-            .output()?;
-        if !extract_out.status.success() {
-            let stderr = String::from_utf8_lossy(&extract_out.stderr).trim().to_string();
-            return Err(CoreError::WinApi(format!(
-                "Failed extracting macOS update archive: {}",
-                stderr
-            )));
-        }
+        // Extract using pure-Rust tar+gzip reader enforcing entry-count caps, total unpacked
+        // byte caps, path traversal rejection, and symlink/hardlink rejection.
+        extract_tar_gz_safely(
+            &archive_path,
+            &extract_dir,
+            MAX_TAR_ENTRIES,
+            MAX_MACOS_UNPACKED_BYTES,
+        )?;
 
         let staged_app = locate_extracted_app_bundle(&extract_dir).ok_or_else(|| {
             CoreError::SafetyBlocked(
@@ -1418,6 +1770,9 @@ fn macos_ureq_execute_stream(
             continue;
         }
 
+        if status_code == 404 {
+            return Err(CoreError::NotFound(HTTP_404_SENTINEL.to_string()));
+        }
         if status_code >= 400 {
             return Err(CoreError::WinApi(format!(
                 "GitHub returned HTTP {}",
@@ -1922,6 +2277,13 @@ fn winhttp_execute_stream(
                 continue;
             }
 
+            if status_code == 404 {
+                unsafe {
+                    let _ = WinHttpCloseHandle(request);
+                    let _ = WinHttpCloseHandle(connect);
+                }
+                return Err(CoreError::NotFound(HTTP_404_SENTINEL.to_string()));
+            }
             if status_code >= 400 {
                 unsafe {
                     let _ = WinHttpCloseHandle(request);
@@ -2168,15 +2530,26 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn write_synthetic_pe(path: &Path, fill_byte: u8) -> String {
+    fn write_synthetic_pe_with_machine(path: &Path, fill_byte: u8, machine: u16, opt_magic: u16) -> String {
         let mut buf = vec![fill_byte; (MIN_PE_EXE_BYTES as usize) + 1024];
         buf[0] = b'M';
         buf[1] = b'Z';
         let pe_offset: u32 = 0x80;
         buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
         buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        buf[0x98..0x9A].copy_from_slice(&opt_magic.to_le_bytes());
         fs::write(path, &buf).unwrap();
         compute_file_sha256(path).unwrap()
+    }
+
+    fn write_synthetic_pe(path: &Path, fill_byte: u8) -> String {
+        write_synthetic_pe_with_machine(
+            path,
+            fill_byte,
+            IMAGE_FILE_MACHINE_AMD64,
+            PE32_PLUS_OPTIONAL_MAGIC,
+        )
     }
 
     #[test]
@@ -2205,6 +2578,18 @@ mod tests {
         ));
         assert!(!is_safe_release_url("https://evil.example.com/unbind.exe"));
         assert!(!is_safe_release_url("http://github.com/Nexusyyan/unbind"));
+        assert!(!is_safe_release_url(
+            "https://github.com/Nexusyyan/unbind/releases/tag/v0.6.0&calc.exe"
+        ));
+        assert!(!is_safe_release_url(
+            "https://github.com/Nexusyyan/unbind/releases/tag/v0.6.0;rm"
+        ));
+        assert!(!is_safe_release_url(
+            "https://user:pass@github.com/Nexusyyan/unbind/releases"
+        ));
+        assert!(!is_safe_release_url(
+            "https://github.com/Nexusyyan/unbind/../other/releases"
+        ));
 
         assert!(is_allowed_download_host("api.github.com"));
         assert!(is_allowed_download_host("github.com"));
@@ -2348,6 +2733,134 @@ mod tests {
 
         cleanup_stale_update_artifacts(&target_exe);
         assert!(!backup.exists());
+
+        // Architecture mismatch must be rejected.
+        let arm_pe = tmp.path().join("arm64-unbind.exe");
+        write_synthetic_pe_with_machine(
+            &arm_pe,
+            0x33,
+            IMAGE_FILE_MACHINE_ARM64,
+            PE32_PLUS_OPTIONAL_MAGIC,
+        );
+        assert!(verify_pe_executable_for_arch(&arm_pe, Some("aarch64")).is_ok());
+        assert!(verify_pe_executable_for_arch(&arm_pe, Some("x86_64")).is_err());
+    }
+
+    #[test]
+    fn test_pe_atomic_swap_rolls_back_on_failure() {
+        let tmp = tempdir().unwrap();
+        let target_exe = tmp.path().join("unbind.exe");
+        let staged_exe = tmp.path().join("staged-unbind.exe");
+
+        let old_hash = write_synthetic_pe(&target_exe, 0x41);
+        let new_hash = write_synthetic_pe(&staged_exe, 0x42);
+
+        let err = apply_staged_binary_swap_with_hook(&staged_exe, &target_exe, &new_hash, || {
+            Err(std::io::Error::other("simulated rename failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated rename failure"));
+        assert!(target_exe.exists(), "target must be restored on rollback");
+        assert_eq!(compute_file_sha256(&target_exe).unwrap(), old_hash);
+        assert!(
+            !backup_path_for_exe(&target_exe).exists(),
+            "backup should be moved back to target during rollback"
+        );
+    }
+
+    #[test]
+    fn test_no_release_yet_404_and_translocation_preflight() {
+        let res = build_no_release_yet_result("0.6.2");
+        assert!(!res.has_update);
+        assert!(res.no_release_yet);
+        assert_eq!(res.current_version, "0.6.2");
+        assert_eq!(res.latest_version, "0.6.2");
+        assert_eq!(res.release_url, RELEASES_FALLBACK_URL);
+
+        assert!(is_macos_translocated_path(Path::new(
+            "/private/var/folders/xx/yy/T/AppTranslocation/1234-ABCD/d/Unbind.app/Contents/MacOS/unbind"
+        )));
+        assert!(!is_macos_translocated_path(Path::new(
+            "/Applications/Unbind.app/Contents/MacOS/unbind"
+        )));
+        let (supported, reason) = detect_macos_update_preflight_for_path(Path::new(
+            "/private/var/folders/xx/T/AppTranslocation/ABCD/d/Unbind.app/Contents/MacOS/unbind",
+        ));
+        assert!(!supported);
+        assert_eq!(reason.as_deref(), Some("app_translocated"));
+    }
+
+    #[test]
+    fn test_tar_gz_safe_extraction_caps_traversal_and_symlink_rejection() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let tmp = tempdir().unwrap();
+
+        let make_tar_gz = |name: &str, build: &dyn Fn(&mut tar::Builder<GzEncoder<File>>)| {
+            let p = tmp.path().join(name);
+            let f = File::create(&p).unwrap();
+            let enc = GzEncoder::new(f, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            build(&mut builder);
+            let enc = builder.into_inner().unwrap();
+            enc.finish().unwrap();
+            p
+        };
+
+        // 1. Valid archive extracts cleanly.
+        let good = make_tar_gz("good.tar.gz", &|b| {
+            let data = b"hello unbind";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "Unbind.app/Contents/Info.plist", &data[..])
+                .unwrap();
+        });
+        let good_out = tmp.path().join("good-out");
+        extract_tar_gz_safely(&good, &good_out, 32, 4096).unwrap();
+        assert_eq!(
+            fs::read(good_out.join("Unbind.app/Contents/Info.plist")).unwrap(),
+            b"hello unbind"
+        );
+
+        // 2. Entry-count bomb rejected.
+        let many_entries = make_tar_gz("many.tar.gz", &|b| {
+            for i in 0..5 {
+                let data = b"x";
+                let mut h = tar::Header::new_gnu();
+                h.set_size(1);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, format!("f{}.txt", i), &data[..])
+                    .unwrap();
+            }
+        });
+        assert!(extract_tar_gz_safely(&many_entries, &tmp.path().join("many-out"), 3, 4096).is_err());
+
+        // 3. Unpacked byte-size bomb rejected.
+        let big = make_tar_gz("big.tar.gz", &|b| {
+            let data = vec![b'A'; 4096];
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "payload.bin", &data[..]).unwrap();
+        });
+        assert!(extract_tar_gz_safely(&big, &tmp.path().join("big-out"), 16, 1024).is_err());
+
+        // 4. Symlink entry rejected.
+        let sym = make_tar_gz("sym.tar.gz", &|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            h.set_cksum();
+            b.append_link(&mut h, "Unbind.app/link", "/etc/passwd")
+                .unwrap();
+        });
+        assert!(extract_tar_gz_safely(&sym, &tmp.path().join("sym-out"), 16, 4096).is_err());
     }
 
     #[cfg(target_os = "macos")]
@@ -2403,13 +2916,15 @@ mod tests {
         write_synthetic_macos_bundle(&staged_app, "com.unbind.desktop", 0x22);
         write_synthetic_macos_bundle(&evil_app, "com.evil.impostor", 0x33);
 
-        assert!(verify_macos_app_bundle(&staged_app).is_ok());
-        assert!(verify_macos_app_bundle(&evil_app).is_err());
+        assert!(verify_macos_app_bundle_for_arch(&staged_app, "aarch64", false).is_ok());
+        assert!(verify_macos_app_bundle_for_arch(&staged_app, "x86_64", false).is_err());
+        assert!(verify_macos_app_bundle_for_arch(&evil_app, "aarch64", false).is_err());
 
         let old_exe_hash = compute_file_sha256(&target_app.join("Contents/MacOS/unbind")).unwrap();
         let new_exe_hash = compute_file_sha256(&staged_app.join("Contents/MacOS/unbind")).unwrap();
 
-        apply_staged_macos_app_swap(&staged_app, &target_app).unwrap();
+        apply_staged_macos_app_swap_with_options(&staged_app, &target_app, false, || Ok(()))
+            .unwrap();
         assert_eq!(
             compute_file_sha256(&target_app.join("Contents/MacOS/unbind")).unwrap(),
             new_exe_hash
@@ -2424,5 +2939,59 @@ mod tests {
 
         cleanup_stale_update_artifacts(&target_app.join("Contents/MacOS/unbind"));
         assert!(!backup_app.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_app_bundle_codesign_verify_and_rollback_on_failure() {
+        let tmp = tempdir().unwrap();
+        let target_app = tmp.path().join("Unbind.app");
+        let staged_app = tmp.path().join("staged").join("Unbind.app");
+
+        // Build two genuine ad-hoc signed macOS bundles using the current test binary (real Mach-O).
+        let self_bin = std::env::current_exe().unwrap();
+        for (bundle_dir, ver) in [(&target_app, "0.6.1"), (&staged_app, "0.6.2")] {
+            let macos_dir = bundle_dir.join("Contents").join("MacOS");
+            fs::create_dir_all(&macos_dir).unwrap();
+            let plist_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.unbind.desktop</string>
+  <key>CFBundleExecutable</key><string>unbind</string>
+  <key>CFBundleShortVersionString</key><string>{}</string>
+</dict></plist>"#,
+                ver
+            );
+            fs::write(bundle_dir.join("Contents").join("Info.plist"), plist_xml).unwrap();
+            fs::copy(&self_bin, macos_dir.join("unbind")).unwrap();
+
+            let sign_out = std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--deep", "--sign", "-"])
+                .arg(bundle_dir)
+                .output()
+                .unwrap();
+            assert!(
+                sign_out.status.success(),
+                "codesign failed: {}",
+                String::from_utf8_lossy(&sign_out.stderr)
+            );
+        }
+
+        // Valid signed bundle passes full verification (arch + codesign --verify --deep --strict).
+        assert!(verify_macos_app_bundle(&staged_app).is_ok());
+
+        // Simulated swap failure rolls back target_app cleanly to version 0.6.1.
+        let err = apply_staged_macos_app_swap_with_options(&staged_app, &target_app, true, || {
+            Err(std::io::Error::other("simulated bundle swap failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated bundle swap failure"));
+        let restored_plist = fs::read_to_string(target_app.join("Contents/Info.plist")).unwrap();
+        assert!(restored_plist.contains("<string>0.6.1</string>"));
+        assert!(!backup_path_for_exe(&target_app).exists());
+
+        // Tampering with signed bundle causes codesign verification to reject it.
+        fs::write(staged_app.join("Contents/tampered.txt"), b"evil").unwrap();
+        assert!(verify_macos_app_bundle(&staged_app).is_err());
     }
 }

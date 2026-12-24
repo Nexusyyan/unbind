@@ -403,6 +403,9 @@ export interface UpdateCheckResult {
   latestVersion: string;
   latestTag?: string;
   hasUpdate: boolean;
+  noReleaseYet?: boolean;
+  inAppUpdateSupported?: boolean;
+  inAppUpdateBlockedReason?: string | null;
   releaseUrl: string;
   publishedAt: string;
   notesPreview: string;

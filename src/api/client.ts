@@ -1986,6 +1986,14 @@ export const api = {
     return invoke<void>("open_external_url", { url });
   },
 
+  async openReleaseUrl(url: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    return invoke<void>("open_release_url", { url });
+  },
+
   async exportApps(
     format: ExportFormat,
     outputPath: string,

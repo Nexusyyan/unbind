@@ -656,6 +656,8 @@
     "updateElevationCancelled": "Administrator elevation was cancelled; update was not applied.",
     "updateNoAsset": "No verified standalone executable was found in this release. Open GitHub Releases to download manually.",
     "updateNoAssetMac": "No verified macOS app archive was found in this release. Open GitHub Releases to download manually.",
+    "updateBlockedMoveToAppsMac": "Move Unbind.app to /Applications to enable one-click in-app updates, or download from GitHub Releases.",
+    "noReleaseYet": "No published release is available yet.",
     "releaseNotes": "Release Notes",
     "hideReleaseNotes": "Hide Notes",
     "releaseNotesEmpty": "Open GitHub Releases to view full details for this version.",

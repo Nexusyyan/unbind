@@ -244,6 +244,7 @@ pub fn run(initial_cli_action: Option<CliAction>) {
             commands::open_path_in_explorer,
             commands::open_key_in_regedit,
             commands::open_external_url,
+            commands::open_release_url,
             commands::export_apps,
             commands::save_inventory_baseline,
             commands::list_inventory_baselines,

@@ -656,6 +656,8 @@
     "updateElevationCancelled": "已取消管理员授权，本次未应用更新。",
     "updateNoAsset": "该版本未附带可校验的单文件更新包，请前往 GitHub Releases 获取。",
     "updateNoAssetMac": "该版本未附带可校验的 macOS 更新包，请前往 GitHub Releases 手动下载。",
+    "updateBlockedMoveToAppsMac": "请将 Unbind.app 移至 /Applications 以启用应用内一键更新，或前往 GitHub Releases 手动下载。",
+    "noReleaseYet": "暂未发布正式版本。",
     "releaseNotes": "发行说明",
     "hideReleaseNotes": "收起说明",
     "releaseNotesEmpty": "请前往 GitHub Releases 查看该版本的完整更新说明。",

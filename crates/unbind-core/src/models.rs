@@ -713,6 +713,12 @@ pub struct UpdateCheckResult {
     #[serde(default)]
     pub latest_tag: String,
     pub has_update: bool,
+    #[serde(default)]
+    pub no_release_yet: bool,
+    #[serde(default = "default_true")]
+    pub in_app_update_supported: bool,
+    #[serde(default)]
+    pub in_app_update_blocked_reason: Option<String>,
     pub release_url: String,
     pub published_at: String,
     pub notes_preview: String,

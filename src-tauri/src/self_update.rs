@@ -12,7 +12,9 @@ use unbind_core::safety::is_process_elevated;
 #[cfg(windows)]
 use unbind_core::updater::{apply_staged_binary_swap, compute_file_sha256, verify_pe_executable};
 #[cfg(target_os = "macos")]
-use unbind_core::updater::{apply_staged_macos_app_swap, verify_macos_app_bundle};
+use unbind_core::updater::{
+    apply_staged_macos_app_swap, detect_macos_update_preflight_for_path, verify_macos_app_bundle,
+};
 use unbind_core::updater::{
     now_epoch_ms, update_outcome_path, updater_temp_root, write_update_outcome,
 };
@@ -265,6 +267,18 @@ pub fn launch_self_update_helper(
 
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Failed resolving current executable path: {}", e))?;
+    let (supported, blocked_reason) = detect_macos_update_preflight_for_path(&current_exe);
+    if !supported {
+        return Err(match blocked_reason.as_deref() {
+            Some("app_translocated") => {
+                "Unbind is running from macOS App Translocation. Move Unbind.app to /Applications to enable in-app updates.".to_string()
+            }
+            Some("readonly_volume") => {
+                "Unbind is running from a read-only disk image or volume. Copy Unbind.app to /Applications to enable in-app updates.".to_string()
+            }
+            _ => "In-app self-update is unavailable from the current launch location.".to_string(),
+        });
+    }
     let target_app = find_enclosing_app_bundle(&current_exe).ok_or_else(|| {
         "In-app self-update requires running from an installed Unbind.app bundle".to_string()
     })?;

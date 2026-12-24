@@ -151,43 +151,64 @@ pub fn open_in_regedit(_full_reg_path: &str) -> CoreResult<()> {
     ))
 }
 
-/// Open an external http(s) URL in the default system browser.
+/// Validate and open an external http(s) URL in the default system browser.
 pub fn open_url(url: &str) -> CoreResult<()> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '|' | ';' | '<' | '>' | '`' | '$' | '"' | '\'' | '\\')
+        })
+    {
         return Err(CoreError::InvalidInput(
-            "Only http:// and https:// URLs are allowed".to_string(),
+            "URL contains forbidden control or shell characters".to_string(),
         ));
     }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| CoreError::InvalidInput(format!("Invalid URL: {}", e)))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(CoreError::InvalidInput(
+            "Only standard http:// and https:// URLs without embedded credentials are allowed"
+                .to_string(),
+        ));
+    }
+    let canonical = parsed.as_str();
     #[cfg(windows)]
     {
+        use std::mem::size_of;
         use std::os::windows::ffi::OsStrExt;
         use windows::core::{w, PCWSTR};
-        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-        let wide: Vec<u16> = std::ffi::OsStr::new(trimmed)
+        let wide: Vec<u16> = std::ffi::OsStr::new(canonical)
             .encode_wide()
             .chain(Some(0))
             .collect();
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(wide.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
         unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
+            ShellExecuteExW(&mut sei)
+                .map_err(|e| CoreError::WinApi(format!("ShellExecuteExW failed: {}", e)))?;
         }
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/open").arg(trimmed).spawn()?;
+        Command::new("/usr/bin/open").arg(canonical).spawn()?;
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        Command::new("xdg-open").arg(trimmed).spawn()?;
+        Command::new("xdg-open").arg(canonical).spawn()?;
     }
     Ok(())
 }

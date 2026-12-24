@@ -73,7 +73,7 @@ use unbind_core::unlocker::{
 };
 use unbind_core::updater::{
     check_github_release, consume_update_outcome as core_consume_update_outcome,
-    download_and_stage_update, UPDATE_CANCELLED_CODE,
+    download_and_stage_update, open_release_url as core_open_release_url, UPDATE_CANCELLED_CODE,
 };
 #[cfg(not(target_os = "macos"))]
 use unbind_core::winget::{
@@ -1237,6 +1237,11 @@ pub fn open_key_in_regedit(key_path: String) -> Result<(), String> {
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
     open_url(&url).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_release_url(url: String) -> Result<(), String> {
+    core_open_release_url(&url).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

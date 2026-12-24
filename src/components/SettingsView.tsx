@@ -166,7 +166,9 @@ export function SettingsView({
     updateStage === "downloading" ||
     updateStage === "verifying" ||
     updateStage === "installing";
-  const canInAppUpdate = Boolean(updateCheck?.exeAssetUrl && updateCheck?.checksumsUrl);
+  const inAppUpdateBlocked = updateCheck?.inAppUpdateSupported === false;
+  const canInAppUpdate =
+    !inAppUpdateBlocked && Boolean(updateCheck?.exeAssetUrl && updateCheck?.checksumsUrl);
   const displayVersion = updateProgress.version || updateCheck?.latestVersion || "";
   const progressPercent = Math.min(100, Math.max(0, Math.round(updateProgress.percent)));
   const releaseNotesText = updateCheck?.notesPreview?.trim() ?? "";
@@ -772,7 +774,7 @@ export function SettingsView({
                       {updateCheck?.releaseUrl && (
                         <button
                           type="button"
-                          onClick={() => api.openExternalUrl(updateCheck.releaseUrl)}
+                          onClick={() => api.openReleaseUrl(updateCheck.releaseUrl)}
                           className="ui-btn-secondary h-7 px-2.5 text-[11.5px]"
                         >
                           <ExternalLink className="h-3 w-3" strokeWidth={1.5} />
@@ -797,7 +799,11 @@ export function SettingsView({
                       </div>
                       {!canInAppUpdate && (
                         <p className="text-[11.5px] text-[var(--text-secondary)]">
-                          {isMac ? dict.settings.updateNoAssetMac : dict.settings.updateNoAsset}
+                          {inAppUpdateBlocked && isMac
+                            ? dict.settings.updateBlockedMoveToAppsMac
+                            : isMac
+                              ? dict.settings.updateNoAssetMac
+                              : dict.settings.updateNoAsset}
                         </p>
                       )}
                     </div>
@@ -818,7 +824,7 @@ export function SettingsView({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => api.openExternalUrl(updateCheck.releaseUrl)}
+                          onClick={() => api.openReleaseUrl(updateCheck.releaseUrl)}
                           className="ui-btn-primary h-7.5 px-3 text-[12px]"
                         >
                           <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -847,7 +853,7 @@ export function SettingsView({
                       {canInAppUpdate && (
                         <button
                           type="button"
-                          onClick={() => api.openExternalUrl(updateCheck.releaseUrl)}
+                          onClick={() => api.openReleaseUrl(updateCheck.releaseUrl)}
                           title={dict.settings.openRelease}
                           className="ui-btn-ghost h-7.5 px-2 text-[11.5px]"
                         >
@@ -869,7 +875,9 @@ export function SettingsView({
                 <div className="num-tabular flex items-center gap-1.5 text-[12px] text-[var(--success-text)]">
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
                   <span>
-                    {dict.settings.upToDate} (v{updateCheck.latestVersion})
+                    {updateCheck.noReleaseYet
+                      ? dict.settings.noReleaseYet
+                      : `${dict.settings.upToDate} (v${updateCheck.latestVersion})`}
                   </span>
                 </div>
               ) : null}
