@@ -925,118 +925,6 @@ pub struct DevCacheCleanReport {
     pub details: Vec<DevCacheCleanItemResult>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_platform_and_dev_cache_serde_camel_case() {
-        let caps = PlatformCapabilities {
-            has_registry: false,
-            has_restore_points: false,
-            has_etw_tracker: false,
-            has_shell_integration: false,
-            has_portable_mode: false,
-            has_separate_store_tab: false,
-            package_manager_name: "homebrew".to_string(),
-        };
-        let status = SystemStatus {
-            is_elevated: false,
-            worker_connected: false,
-            portable_mode: false,
-            data_dir: "/tmp/unbind".to_string(),
-            windows_version: "macOS 15.0 (Apple Silicon)".to_string(),
-            app_version: "0.6.0".to_string(),
-            platform: PlatformKind::Macos,
-            os_version: "macOS 15.0 (Apple Silicon)".to_string(),
-            arch: "aarch64".to_string(),
-            capabilities: caps,
-        };
-        let val = serde_json::to_value(&status).unwrap();
-        assert_eq!(val["platform"], "macos");
-        assert_eq!(val["osVersion"], "macOS 15.0 (Apple Silicon)");
-        assert_eq!(val["arch"], "aarch64");
-        assert_eq!(val["capabilities"]["hasRegistry"], false);
-        assert_eq!(val["capabilities"]["hasRestorePoints"], false);
-        assert_eq!(val["capabilities"]["hasEtwTracker"], false);
-        assert_eq!(val["capabilities"]["hasShellIntegration"], false);
-        assert_eq!(val["capabilities"]["hasPortableMode"], false);
-        assert_eq!(val["capabilities"]["hasSeparateStoreTab"], false);
-        assert_eq!(val["capabilities"]["packageManagerName"], "homebrew");
-
-        assert_eq!(serde_json::to_value(AppKind::MacApp).unwrap(), "macApp");
-        assert_eq!(serde_json::to_value(Arch::Universal).unwrap(), "universal");
-        assert_eq!(
-            serde_json::to_value(PackageManagerKind::Homebrew).unwrap(),
-            "homebrew"
-        );
-        assert_eq!(
-            serde_json::to_value(LeftoverKind::LaunchAgent).unwrap(),
-            "launchAgent"
-        );
-        assert_eq!(
-            serde_json::to_value(LeftoverKind::LaunchDaemon).unwrap(),
-            "launchDaemon"
-        );
-        assert_eq!(
-            serde_json::to_value(LeftoverKind::PreferencePlist).unwrap(),
-            "preferencePlist"
-        );
-        assert_eq!(
-            serde_json::to_value(StartupSource::MacLaunchAgentUser).unwrap(),
-            "macLaunchAgentUser"
-        );
-        assert_eq!(
-            serde_json::to_value(StartupSource::MacLaunchAgentGlobal).unwrap(),
-            "macLaunchAgentGlobal"
-        );
-        assert_eq!(
-            serde_json::to_value(StartupSource::MacLaunchDaemon).unwrap(),
-            "macLaunchDaemon"
-        );
-
-        let item = DevCacheItem {
-            id: "xcode-derived".to_string(),
-            name: "Xcode DerivedData".to_string(),
-            ecosystem: "xcode".to_string(),
-            category: DevCacheCategory::AppleXcode,
-            source: DevCacheSource::Global,
-            safety: DevCacheSafety::Safe,
-            path: "/Users/test/Library/Developer/Xcode/DerivedData".to_string(),
-            project_root: None,
-            project_name: None,
-            artifact_kind: None,
-            size_bytes: 1024,
-            item_count: 10,
-            last_modified_days: Some(3),
-            is_active_project: false,
-            description_code: "xcode_derived_data".to_string(),
-            advisory_command: None,
-            children: vec![DevCacheChild {
-                id: "child-1".to_string(),
-                name: "Demo-abc".to_string(),
-                path: "/Users/test/Library/Developer/Xcode/DerivedData/Demo-abc".to_string(),
-                size_bytes: 1024,
-                last_modified_days: Some(3),
-            }],
-            selected_by_default: true,
-            requires_elevation: false,
-        };
-        let item_val = serde_json::to_value(&item).unwrap();
-        assert_eq!(item_val["category"], "appleXcode");
-        assert_eq!(item_val["source"], "global");
-        assert_eq!(item_val["safety"], "safe");
-        assert_eq!(item_val["sizeBytes"], 1024);
-        assert_eq!(item_val["itemCount"], 10);
-        assert_eq!(item_val["lastModifiedDays"], 3);
-        assert_eq!(item_val["isActiveProject"], false);
-        assert_eq!(item_val["descriptionCode"], "xcode_derived_data");
-        assert_eq!(item_val["selectedByDefault"], true);
-        assert_eq!(item_val["requiresElevation"], false);
-        assert_eq!(item_val["children"][0]["sizeBytes"], 1024);
-    }
-}
-
 pub const BASELINE_FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1229,4 +1117,116 @@ pub enum BaselineFileInspection {
         suggested_scope: BaselineScanScope,
         warning: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_platform_and_dev_cache_serde_camel_case() {
+        let caps = PlatformCapabilities {
+            has_registry: false,
+            has_restore_points: false,
+            has_etw_tracker: false,
+            has_shell_integration: false,
+            has_portable_mode: false,
+            has_separate_store_tab: false,
+            package_manager_name: "homebrew".to_string(),
+        };
+        let status = SystemStatus {
+            is_elevated: false,
+            worker_connected: false,
+            portable_mode: false,
+            data_dir: "/tmp/unbind".to_string(),
+            windows_version: "macOS 15.0 (Apple Silicon)".to_string(),
+            app_version: "0.6.0".to_string(),
+            platform: PlatformKind::Macos,
+            os_version: "macOS 15.0 (Apple Silicon)".to_string(),
+            arch: "aarch64".to_string(),
+            capabilities: caps,
+        };
+        let val = serde_json::to_value(&status).unwrap();
+        assert_eq!(val["platform"], "macos");
+        assert_eq!(val["osVersion"], "macOS 15.0 (Apple Silicon)");
+        assert_eq!(val["arch"], "aarch64");
+        assert_eq!(val["capabilities"]["hasRegistry"], false);
+        assert_eq!(val["capabilities"]["hasRestorePoints"], false);
+        assert_eq!(val["capabilities"]["hasEtwTracker"], false);
+        assert_eq!(val["capabilities"]["hasShellIntegration"], false);
+        assert_eq!(val["capabilities"]["hasPortableMode"], false);
+        assert_eq!(val["capabilities"]["hasSeparateStoreTab"], false);
+        assert_eq!(val["capabilities"]["packageManagerName"], "homebrew");
+
+        assert_eq!(serde_json::to_value(AppKind::MacApp).unwrap(), "macApp");
+        assert_eq!(serde_json::to_value(Arch::Universal).unwrap(), "universal");
+        assert_eq!(
+            serde_json::to_value(PackageManagerKind::Homebrew).unwrap(),
+            "homebrew"
+        );
+        assert_eq!(
+            serde_json::to_value(LeftoverKind::LaunchAgent).unwrap(),
+            "launchAgent"
+        );
+        assert_eq!(
+            serde_json::to_value(LeftoverKind::LaunchDaemon).unwrap(),
+            "launchDaemon"
+        );
+        assert_eq!(
+            serde_json::to_value(LeftoverKind::PreferencePlist).unwrap(),
+            "preferencePlist"
+        );
+        assert_eq!(
+            serde_json::to_value(StartupSource::MacLaunchAgentUser).unwrap(),
+            "macLaunchAgentUser"
+        );
+        assert_eq!(
+            serde_json::to_value(StartupSource::MacLaunchAgentGlobal).unwrap(),
+            "macLaunchAgentGlobal"
+        );
+        assert_eq!(
+            serde_json::to_value(StartupSource::MacLaunchDaemon).unwrap(),
+            "macLaunchDaemon"
+        );
+
+        let item = DevCacheItem {
+            id: "xcode-derived".to_string(),
+            name: "Xcode DerivedData".to_string(),
+            ecosystem: "xcode".to_string(),
+            category: DevCacheCategory::AppleXcode,
+            source: DevCacheSource::Global,
+            safety: DevCacheSafety::Safe,
+            path: "/Users/test/Library/Developer/Xcode/DerivedData".to_string(),
+            project_root: None,
+            project_name: None,
+            artifact_kind: None,
+            size_bytes: 1024,
+            item_count: 10,
+            last_modified_days: Some(3),
+            is_active_project: false,
+            description_code: "xcode_derived_data".to_string(),
+            advisory_command: None,
+            children: vec![DevCacheChild {
+                id: "child-1".to_string(),
+                name: "Demo-abc".to_string(),
+                path: "/Users/test/Library/Developer/Xcode/DerivedData/Demo-abc".to_string(),
+                size_bytes: 1024,
+                last_modified_days: Some(3),
+            }],
+            selected_by_default: true,
+            requires_elevation: false,
+        };
+        let item_val = serde_json::to_value(&item).unwrap();
+        assert_eq!(item_val["category"], "appleXcode");
+        assert_eq!(item_val["source"], "global");
+        assert_eq!(item_val["safety"], "safe");
+        assert_eq!(item_val["sizeBytes"], 1024);
+        assert_eq!(item_val["itemCount"], 10);
+        assert_eq!(item_val["lastModifiedDays"], 3);
+        assert_eq!(item_val["isActiveProject"], false);
+        assert_eq!(item_val["descriptionCode"], "xcode_derived_data");
+        assert_eq!(item_val["selectedByDefault"], true);
+        assert_eq!(item_val["requiresElevation"], false);
+        assert_eq!(item_val["children"][0]["sizeBytes"], 1024);
+    }
 }
