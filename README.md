@@ -62,6 +62,73 @@ Grab the latest prebuilt Windows and macOS binaries from **[GitHub Releases](htt
 - **Native Desktop Polish, Tray / Menu Bar Popover & Verified Self-Updater**: Frameless Mica/Acrylic window on Windows and native **Overlay TitleBar** on macOS, custom CSS-styled bilingual system tray / macOS Menu Bar popover (`tray-macos-template.png`), zero-UAC Windows Explorer `HKCU` context menu, and verified in-app self-updater (`WinHTTP` + PE verification on Windows; `ureq` + `scutil --proxy` + Mach-O/`Info.plist` verification + atomic `.app` swap on macOS) backed by `SHA256SUMS.txt`.
 - **Privilege-Separated Architecture**: Main UI always stays non-elevated; privileged tasks route on demand to `--elevated-worker` over a PID- and token-verified Named Pipe (Windows UAC) or `0600` Unix Domain Socket + `LOCAL_PEERPID` handshake (macOS SecurityAgent prompt only for `/Library/*` or root-owned targets). Bilingual UI (English / Simplified Chinese) with pure neutral Light and Dark themes.
 
+## AI Integration
+
+Unbind ships a single-executable AI-first surface (`unbind <cmd> --json` and `unbind mcp` over stdio) sharing the same core engine as the desktop GUI:
+
+### CLI (`--json`)
+
+Every command supports `--json` (emitting a single `{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message","hint"}}` envelope on stdout; exit `0` ok, `1` domain error, `2` usage) and `--profile <DIR>` / `UNBIND_PROFILE` for full profile isolation:
+
+```bash
+# Diagnostics, runtime snapshot, structured logs, and redacted offline debug bundle
+unbind doctor --json
+unbind status --json
+unbind logs --lines 50 --json
+unbind debug-bundle --out /tmp/unbind-diag.zip --json
+
+# Read-only inventory, leftover scan, history, backups, and developer caches
+unbind apps list --query vscode --json
+unbind leftovers scan --target "/path/to/target" --json
+unbind dev-cache scan --workspace-root "/path/to/projects" --skip-global --json
+unbind history --lines 20 --json
+unbind backups list --json
+
+# Safe mutations: preview with --dry-run; destructive removal REQUIRES --confirm
+unbind settings set --theme dark --dry-run --json
+unbind uninstall --target "/path/to/fixture" --dry-run --json
+unbind uninstall --target "/path/to/fixture" --confirm --json
+```
+
+### MCP Server (`unbind mcp`)
+
+Print a ready-to-paste client configuration pointing at the current executable:
+
+```bash
+unbind mcp --print-config
+```
+
+**Antigravity (AGY)** (`~/.gemini/config/mcp_config.json`) & **Claude Code** (`.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "unbind": {
+      "command": "/Applications/Unbind.app/Contents/MacOS/unbind",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Claude Code CLI**:
+
+```bash
+claude mcp add unbind -- /Applications/Unbind.app/Contents/MacOS/unbind mcp
+```
+
+**Codex** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.unbind]
+command = "/Applications/Unbind.app/Contents/MacOS/unbind"
+args = ["mcp"]
+```
+
+*(On Windows, replace the command path with `C:\\path\\to\\unbind.exe`.)*
+
+Exposed MCP tools include read-only diagnostics/inventory (`doctor`, `status`, `tail_logs`, `list_apps`, `scan_leftovers`, `list_history`, `list_backups`, `scan_dev_caches`), non-destructive operations (`create_debug_bundle`, `update_settings` with `dry_run`), and confirmation-gated destructive tools (`uninstall_target`, `clean_paths` -- both support `dry_run: true` and reject calls missing `confirm: true` with `CONFIRMATION_REQUIRED`).
+
 ## Architecture
 
 ```text
@@ -105,12 +172,12 @@ node scripts/generate-macos-icons.mjs
 # Launch in development mode
 pnpm tauri dev
 
-# Build native .app bundle, ad-hoc sign/verify, and optionally package UDZO .dmg via hdiutil
+# Build native .app bundle, ad-hoc sign/verify, and optionally package ULMO .dmg via hdiutil
 pnpm tauri build --bundles app
 codesign --force --deep --sign - target/release/bundle/macos/Unbind.app
 codesign --verify --deep --strict target/release/bundle/macos/Unbind.app
 # Optional DMG packaging from the verified signed .app:
-# stage=$(mktemp -d) && cp -a target/release/bundle/macos/Unbind.app "$stage/" && ln -s /Applications "$stage/Applications" && hdiutil create -volname "Unbind" -srcfolder "$stage" -ov -format UDZO Unbind.dmg && rm -rf "$stage"
+# stage=$(mktemp -d) && cp -a target/release/bundle/macos/Unbind.app "$stage/" && ln -s /Applications "$stage/Applications" && hdiutil create -volname "Unbind" -srcfolder "$stage" -ov -format ULMO Unbind.dmg && rm -rf "$stage"
 ```
 
 ### Windows Commands

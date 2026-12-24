@@ -30,7 +30,7 @@
   --bar-fill: #71717a;
 
   /* Semantic states (low-presence by default; soft tint on hover/alerts) */
-  --danger-text: #dc2626;
+  --danger-text: #c81e1e;
   --danger-bg-hover: #fef2f2;
   --danger-border: rgba(220, 38, 38, 0.18);
   --success-text: #15803d;

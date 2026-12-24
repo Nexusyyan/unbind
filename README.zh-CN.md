@@ -62,6 +62,73 @@
 - **原生桌面外观、托盘/菜单栏弹层与校验自更新**：Windows 采用无边框 Mica/Acrylic 界面与 `WinHTTP` + PE 校验自更新；macOS 采用原生 **Overlay 透明标题栏**、原生菜单栏模板图标 (`tray-macos-template.png`) 左键弹层以及基于 `ureq` + `scutil --proxy` + Mach-O/`Info.plist` 校验与 `.app` 原子替换的应用内自更新（统一校验 `SHA256SUMS.txt`）。
 - **权限分离架构**：主界面始终以普通用户运行；高权限操作按需交由 `--elevated-worker` 执行——Windows 经由双向校验的命名管道（单次会话一次 UAC），macOS 经由 `0600` Unix Domain Socket + `LOCAL_PEERPID` 校验（仅在操作 `/Library/*` 或 root 所属目标时按需弹窗）。内置中/英双语与纯中性浅色/深色主题。
 
+## AI 集成（CLI 与 MCP）
+
+Unbind 在同一可执行文件中内置了面向 AI 代理的完整机器接口（`unbind <cmd> --json` 与基于官方 `rmcp` 的 `unbind mcp` stdio 服务），与桌面界面共享同一核心引擎：
+
+### CLI (`--json`)
+
+所有子命令均支持 `--json`（stdout 仅输出单条 `{"ok":true,"data":...}` 或 `{"ok":false,"error":{"code","message","hint"}}` 信封；退出码 `0` 成功、`1` 业务错误、`2` 参数错误）及 `--profile <DIR>` / `UNBIND_PROFILE` 隔离环境：
+
+```bash
+# 自检诊断、运行态快照、按日轮转结构化日志与脱敏诊断包
+unbind doctor --json
+unbind status --json
+unbind logs --lines 50 --json
+unbind debug-bundle --out /tmp/unbind-diag.zip --json
+
+# 只读软件清单、残留扫描、开发者缓存扫描、操作历史与备份列表
+unbind apps list --query vscode --json
+unbind leftovers scan --target "/path/to/target" --json
+unbind dev-cache scan --workspace-root "/path/to/projects" --skip-global --json
+unbind history --lines 20 --json
+unbind backups list --json
+
+# 安全变更：支持 --dry-run 预览；所有破坏性卸载/清理必须显式携带 --confirm
+unbind settings set --theme dark --dry-run --json
+unbind uninstall --target "/path/to/fixture" --dry-run --json
+unbind uninstall --target "/path/to/fixture" --confirm --json
+```
+
+### MCP Server (`unbind mcp`)
+
+一键输出指向当前可执行文件的 MCP 客户端配置片段：
+
+```bash
+unbind mcp --print-config
+```
+
+**Antigravity (AGY)**（`~/.gemini/config/mcp_config.json`）与 **Claude Code**（`.mcp.json`）：
+
+```json
+{
+  "mcpServers": {
+    "unbind": {
+      "command": "/Applications/Unbind.app/Contents/MacOS/unbind",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Claude Code CLI**：
+
+```bash
+claude mcp add unbind -- /Applications/Unbind.app/Contents/MacOS/unbind mcp
+```
+
+**Codex**（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.unbind]
+command = "/Applications/Unbind.app/Contents/MacOS/unbind"
+args = ["mcp"]
+```
+
+*（Windows 下请将路径替换为 `C:\\path\\to\\unbind.exe`。）*
+
+MCP 服务暴露只读诊断与发现工具（`doctor`、`status`、`tail_logs`、`list_apps`、`scan_leftovers`、`list_history`、`list_backups`、`scan_dev_caches`）、非破坏性工具（`create_debug_bundle`、支持 `dry_run` 的 `update_settings`），以及强制确认门禁的破坏性工具（`uninstall_target`、`clean_paths`——均支持 `dry_run: true`，未显式传入 `confirm: true` 时一律拒绝并返回 `CONFIRMATION_REQUIRED`）。
+
 ## 架构概览
 
 ```text
@@ -99,12 +166,12 @@ node scripts/generate-macos-icons.mjs
 # 启动开发模式
 pnpm tauri dev
 
-# 构建原生 .app 应用包、完成 Ad-hoc 签名校验，并可按需使用 hdiutil 打包 UDZO .dmg
+# 构建原生 .app 应用包、完成 Ad-hoc 签名校验，并可按需使用 hdiutil 打包 ULMO .dmg
 pnpm tauri build --bundles app
 codesign --force --deep --sign - target/release/bundle/macos/Unbind.app
 codesign --verify --deep --strict target/release/bundle/macos/Unbind.app
 # 可选：从已签名的 .app 直接生成 .dmg（绕开无头环境 Finder AppleScript 超时）
-# stage=$(mktemp -d) && cp -a target/release/bundle/macos/Unbind.app "$stage/" && ln -s /Applications "$stage/Applications" && hdiutil create -volname "Unbind" -srcfolder "$stage" -ov -format UDZO Unbind.dmg && rm -rf "$stage"
+# stage=$(mktemp -d) && cp -a target/release/bundle/macos/Unbind.app "$stage/" && ln -s /Applications "$stage/Applications" && hdiutil create -volname "Unbind" -srcfolder "$stage" -ov -format ULMO Unbind.dmg && rm -rf "$stage"
 ```
 
 ### Windows (PowerShell)
