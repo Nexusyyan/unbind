@@ -1141,22 +1141,45 @@ impl AgentCore {
             }
         }
 
-        let trace = app
-            .tracked_trace_id
-            .as_deref()
-            .and_then(|tid| load_trace_by_id(&self.storage.traces_dir(), tid));
-        let mut items: Vec<LeftoverItem> = scan_leftovers(&app, trace.as_ref())
-            .into_iter()
-            .filter(|i| i.confidence != ConfidenceLevel::Protected)
-            .collect();
+        let explicit_path = Path::new(req.target.trim());
+        let is_explicit_non_exec_file = explicit_path.is_file()
+            && !matches!(
+                explicit_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref(),
+                Some("exe" | "msi" | "lnk" | "app")
+            );
+
+        // Do not expand a plain non-executable file target into its enclosing parent directory
+        // (which on Windows would mark the entire parent folder for removal).
+        let mut items: Vec<LeftoverItem> = if is_explicit_non_exec_file {
+            Vec::new()
+        } else {
+            let trace = app
+                .tracked_trace_id
+                .as_deref()
+                .and_then(|tid| load_trace_by_id(&self.storage.traces_dir(), tid));
+            scan_leftovers(&app, trace.as_ref())
+                .into_iter()
+                .filter(|i| i.confidence != ConfidenceLevel::Protected)
+                .collect()
+        };
 
         // Ensure an explicit existing filesystem fixture target is included in removal preview/plan.
-        let explicit_path = Path::new(req.target.trim());
         if explicit_path.exists() && !is_protected_path(explicit_path) {
             let target_str = explicit_path.to_string_lossy().to_string();
-            let already_present = items
-                .iter()
-                .any(|i| i.path.eq_ignore_ascii_case(&target_str));
+            let canon_target = fs::canonicalize(explicit_path).ok();
+            let already_present = items.iter().any(|i| {
+                if i.path.eq_ignore_ascii_case(&target_str) {
+                    return true;
+                }
+                if let (Some(ct), Ok(ci)) = (&canon_target, fs::canonicalize(&i.path)) {
+                    return ct == &ci || ct.starts_with(&ci);
+                }
+                false
+            });
             if !already_present {
                 let is_dir = explicit_path.is_dir();
                 let size_bytes = if is_dir {
