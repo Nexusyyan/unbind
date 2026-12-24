@@ -8,6 +8,7 @@ import {
   Clock,
   Copy,
   Database,
+  FileCog,
   FileText,
   Folder,
   FolderOpen,
@@ -48,6 +49,38 @@ import {
 import { ConfirmDialog } from "./ConfirmDialog";
 
 type WizardStage = "prepare" | "uninstalling" | "scanning" | "review" | "cleaning" | "done";
+
+const FILE_ASSOC_REASON_CODES = new Set([
+  "file_association_ref",
+  "file_assoc_progid",
+  "file_ext_default_progid",
+  "open_with_progid",
+  "open_with_list_ref",
+  "file_ext_user_choice",
+  "registered_app_ref",
+  "assoc_toast_ref",
+]);
+
+function isFileAssociationLeftover(item: LeftoverItem): boolean {
+  return (
+    (item.kind === "registryKey" || item.kind === "registryValue") &&
+    Boolean(item.reasonCode && FILE_ASSOC_REASON_CODES.has(item.reasonCode))
+  );
+}
+
+function computeInitialCollapsedGroups(items: LeftoverItem[]): Set<string> {
+  const next = new Set<string>();
+  const assocCount = items.filter(isFileAssociationLeftover).length;
+  if (assocCount > 15) {
+    next.add("fileAssociations");
+  }
+  return next;
+}
+
+function formatRegValueDisplayName(valueName: string | null | undefined): string | null {
+  if (valueName === null || valueName === undefined) return null;
+  return valueName === "" ? "(Default)" : valueName;
+}
 
 interface UninstallWizardModalProps {
   dict: Dict;
@@ -110,7 +143,9 @@ export function UninstallWizardModal({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() =>
     new Set((preloadedLeftovers ?? []).filter((i) => i.selectedByDefault).map((i) => i.id)),
   );
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() =>
+    computeInitialCollapsedGroups(preloadedLeftovers ?? []),
+  );
   const [locks, setLocks] = useState<LockingProcessInfo[]>([]);
   const [checkingLocks, setCheckingLocks] = useState(false);
   const [lastChosenItems, setLastChosenItems] = useState<LeftoverItem[]>([]);
@@ -180,6 +215,7 @@ export function UninstallWizardModal({
       const found = await api.scanAppLeftovers(app);
       setLeftovers(found);
       setSelectedIds(new Set(found.filter((i) => i.selectedByDefault).map((i) => i.id)));
+      setCollapsedGroups(computeInitialCollapsedGroups(found));
       setStage("review");
     } catch (err) {
       setErrorMsg(String(err));
@@ -451,7 +487,8 @@ export function UninstallWizardModal({
     if (!q) return leftovers;
     return leftovers.filter((item) => {
       const localizedReason = formatLeftoverReason(item, dict);
-      const hay = `${item.path} ${item.valueName ?? ""} ${localizedReason}`.toLowerCase();
+      const displayVal = formatRegValueDisplayName(item.valueName) ?? "";
+      const hay = `${item.path} ${displayVal} ${localizedReason}`.toLowerCase();
       return hay.includes(q);
     });
   }, [leftovers, leftoverQuery, dict]);
@@ -459,6 +496,7 @@ export function UninstallWizardModal({
   const grouped = useMemo(() => {
     const map: Record<string, LeftoverItem[]> = {
       registry: [],
+      fileAssociations: [],
       preferences: [],
       filesystem: [],
       shortcuts: [],
@@ -468,7 +506,11 @@ export function UninstallWizardModal({
     };
     for (const item of filteredLeftovers) {
       if (item.kind === "registryKey" || item.kind === "registryValue") {
-        map.registry.push(item);
+        if (isFileAssociationLeftover(item)) {
+          map.fileAssociations.push(item);
+        } else {
+          map.registry.push(item);
+        }
       } else if (item.kind === "preferencePlist") {
         map.preferences.push(item);
       } else if (item.kind === "launchAgent") {
@@ -577,6 +619,7 @@ export function UninstallWizardModal({
 
   const groupMeta: Array<[string, string, typeof Database]> = [
     ["registry", dict.wizard.groupRegistry, Database],
+    ["fileAssociations", dict.wizard.groupFileAssociations, FileCog],
     ["filesystem", dict.wizard.groupFilesystem, Folder],
     ["preferences", dict.wizard.groupPreferences, FileText],
     ["launchAgents", dict.wizard.groupLaunchAgents, Wrench],
@@ -977,7 +1020,7 @@ export function UninstallWizardModal({
                     {groupMeta.map(([groupKey, groupTitle, GroupIcon]) => {
                       const items = grouped[groupKey];
                       if (items.length === 0) return null;
-                      const collapsed = collapsedGroups.has(groupKey);
+                      const collapsed = !leftoverQuery.trim() && collapsedGroups.has(groupKey);
                       const checkedInGroup = items.filter((i) => selectedIds.has(i.id)).length;
                       const allChecked = checkedInGroup === items.length;
                       const partialChecked = checkedInGroup > 0 && checkedInGroup < items.length;
@@ -1044,6 +1087,8 @@ export function UninstallWizardModal({
                                     item.kind === "registryValue" ||
                                     item.kind === "service");
 
+                                const displayVal = formatRegValueDisplayName(item.valueName);
+
                                 return (
                                   <div
                                     key={item.id}
@@ -1064,8 +1109,8 @@ export function UninstallWizardModal({
                                       <div className="flex items-center gap-1.5">
                                         <KindIcon kind={item.kind} />
                                         <span className="truncate font-mono text-[11.5px] text-[var(--text-primary)]">
-                                          {item.valueName
-                                            ? `${item.path}  ->  [${item.valueName}]`
+                                          {displayVal
+                                            ? `${item.path}  ->  [${displayVal}]`
                                             : item.path}
                                         </span>
                                       </div>
@@ -1156,8 +1201,8 @@ export function UninstallWizardModal({
                                           aria-label={dict.common.copy}
                                           onClick={() =>
                                             handleCopyPath(
-                                              item.valueName
-                                                ? `${item.path}\\${item.valueName}`
+                                              displayVal
+                                                ? `${item.path}\\${displayVal}`
                                                 : item.path,
                                             )
                                           }

@@ -1235,14 +1235,18 @@ pub fn execute_cleanup(
 ) -> CoreResult<CleanupReport> {
     #[cfg(windows)]
     {
-        execute_cleanup_with_hooks(
+        let report = execute_cleanup_with_hooks(
             app_name,
             items,
             options,
             backup_dir,
             &WinRegExportReader,
             delete_fs_item,
-        )
+        )?;
+        if should_notify_shell_associations_changed(items, &report) {
+            notify_shell_associations_changed();
+        }
+        Ok(report)
     }
     #[cfg(not(windows))]
     {
@@ -1254,6 +1258,61 @@ pub fn execute_cleanup(
             || export_registry_backup(items, app_name, backup_dir),
             delete_fs_item,
         )
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_shell_association_path(item: &LeftoverItem) -> bool {
+    if item.kind == LeftoverKind::Shortcut {
+        return true;
+    }
+    if !matches!(
+        item.kind,
+        LeftoverKind::RegistryKey | LeftoverKind::RegistryValue
+    ) {
+        return false;
+    }
+    let lower = item.path.to_ascii_lowercase();
+    lower.contains("\\software\\classes\\")
+        || lower.contains("\\explorer\\fileexts\\")
+        || lower.contains("\\shell\\associations\\urlassociations\\")
+        || lower.contains("\\registeredapplications")
+        || lower.contains("\\applicationassociationtoasts")
+        || lower.contains("\\app paths\\")
+        || lower.contains("\\muicache")
+}
+
+#[cfg(any(windows, test))]
+fn should_notify_shell_associations_changed(
+    items: &[LeftoverItem],
+    report: &CleanupReport,
+) -> bool {
+    if report.succeeded == 0 {
+        return false;
+    }
+    let succeeded_ids: std::collections::HashSet<&str> = report
+        .details
+        .iter()
+        .filter(|d| d.success)
+        .map(|d| d.item_id.as_str())
+        .collect();
+    items
+        .iter()
+        .any(|item| succeeded_ids.contains(item.id.as_str()) && is_shell_association_path(item))
+}
+
+#[cfg(windows)]
+pub fn notify_shell_associations_changed() {
+    use windows::Win32::UI::Shell::{
+        SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_FLUSHNOWAIT, SHCNF_IDLIST,
+    };
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED,
+            SHCNF_IDLIST | SHCNF_FLUSHNOWAIT,
+            None,
+            None,
+        );
     }
 }
 
@@ -2269,5 +2328,110 @@ mod tests {
         assert_eq!(perm_report.succeeded, 1);
         assert_eq!(perm_report.failed, 0);
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn test_should_notify_shell_associations_changed() {
+        let assoc_item = LeftoverItem {
+            id: "assoc-1".into(),
+            kind: LeftoverKind::RegistryKey,
+            path: "HKCU\\Software\\Classes\\Demo.AssocFile.PNG".into(),
+            value_name: None,
+            size_bytes: 0,
+            confidence: ConfidenceLevel::High,
+            reason: "ProgID".into(),
+            reason_code: "file_assoc_progid".into(),
+            reason_param: Some("Demo.AssocFile.PNG".into()),
+            selected_by_default: true,
+            requires_elevation: false,
+            provenance: None,
+            reg_action: None,
+            previous_reg_value: None,
+        };
+        let plain_item = LeftoverItem {
+            id: "plain-1".into(),
+            kind: LeftoverKind::Directory,
+            path: "C:\\Users\\Demo\\AppData\\Local\\Demo".into(),
+            value_name: None,
+            size_bytes: 0,
+            confidence: ConfidenceLevel::High,
+            reason: "AppData".into(),
+            reason_code: "exact_app_name".into(),
+            reason_param: Some("Demo".into()),
+            selected_by_default: true,
+            requires_elevation: false,
+            provenance: None,
+            reg_action: None,
+            previous_reg_value: None,
+        };
+
+        let ok_assoc_report = CleanupReport {
+            succeeded: 1,
+            failed: 0,
+            scheduled_for_reboot: 0,
+            freed_bytes: 0,
+            reg_backup_path: None,
+            restore_point_created: false,
+            details: vec![CleanupItemResult {
+                item_id: "assoc-1".into(),
+                path: assoc_item.path.clone(),
+                success: true,
+                scheduled_for_reboot: false,
+                error: None,
+                recycle_bin_failed: false,
+                backup_incomplete: false,
+            }],
+            incomplete_registry_backups: Vec::new(),
+        };
+        assert!(should_notify_shell_associations_changed(
+            std::slice::from_ref(&assoc_item),
+            &ok_assoc_report
+        ));
+
+        let ok_plain_report = CleanupReport {
+            succeeded: 1,
+            failed: 0,
+            scheduled_for_reboot: 0,
+            freed_bytes: 0,
+            reg_backup_path: None,
+            restore_point_created: false,
+            details: vec![CleanupItemResult {
+                item_id: "plain-1".into(),
+                path: plain_item.path.clone(),
+                success: true,
+                scheduled_for_reboot: false,
+                error: None,
+                recycle_bin_failed: false,
+                backup_incomplete: false,
+            }],
+            incomplete_registry_backups: Vec::new(),
+        };
+        assert!(!should_notify_shell_associations_changed(
+            std::slice::from_ref(&plain_item),
+            &ok_plain_report
+        ));
+
+        let failed_assoc_report = CleanupReport {
+            succeeded: 0,
+            failed: 1,
+            scheduled_for_reboot: 0,
+            freed_bytes: 0,
+            reg_backup_path: None,
+            restore_point_created: false,
+            details: vec![CleanupItemResult {
+                item_id: "assoc-1".into(),
+                path: assoc_item.path.clone(),
+                success: false,
+                scheduled_for_reboot: false,
+                error: Some("denied".into()),
+                recycle_bin_failed: false,
+                backup_incomplete: false,
+            }],
+            incomplete_registry_backups: Vec::new(),
+        };
+        assert!(!should_notify_shell_associations_changed(
+            std::slice::from_ref(&assoc_item),
+            &failed_assoc_report
+        ));
     }
 }
