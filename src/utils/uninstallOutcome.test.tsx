@@ -71,7 +71,7 @@ const windowsStatus: SystemStatus = {
   portableMode: false,
   dataDir: "C:\\Temp\\unbind-data",
   windowsVersion: "Windows 11 24H2 (x64)",
-  appVersion: "0.6.2",
+  appVersion: "0.7.0",
   platform: "windows",
   osVersion: "Windows 11 24H2 (x64)",
   arch: "x64",

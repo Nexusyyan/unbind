@@ -654,7 +654,7 @@ export function SettingsView({
             <div>
               {dict.settings.versionLabel}{" "}
               <span className="num-tabular font-mono text-[var(--text-primary)]">
-                v{status?.appVersion ?? "0.6.2"}
+                v{status?.appVersion ?? "0.7.0"}
               </span>{" "}
               | Tauri v2 + Rust + React / TypeScript
             </div>

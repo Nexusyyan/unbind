@@ -20,7 +20,7 @@ import { detectFallbackPlatform } from "../utils/platform";
 import { BrandLogo } from "./BrandLogo";
 
 const DEFAULT_SNAPSHOT: TraySnapshot = {
-  appVersion: "0.6.2",
+  appVersion: "0.7.0",
   isElevated: false,
   workerConnected: false,
   portableMode: false,
