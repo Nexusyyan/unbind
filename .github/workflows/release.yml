@@ -184,6 +184,11 @@ jobs:
           $script | node -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Privacy and secret hygiene check
+        run: |
+          node scripts/check-privacy.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run frontend checks and build bundle
         run: |
           pnpm typecheck
@@ -378,6 +383,9 @@ jobs:
           console.log("OK: all source files are pure 7-bit ASCII");
           EOF
 
+      - name: Privacy and secret hygiene check
+        run: node scripts/check-privacy.mjs
+
       - name: Run frontend checks and build bundle
         run: |
           pnpm typecheck
@@ -489,12 +497,12 @@ jobs:
           DMG_NAME="unbind-${TAG}-aarch64-macos.dmg"
           TARBALL_NAME="unbind-${TAG}-aarch64-macos.app.tar.gz"
 
-          # Stage verified signed Unbind.app + /Applications symlink and build UDZO DMG
+          # Stage verified signed Unbind.app + /Applications symlink and build ULMO DMG
           # directly with hdiutil (avoids Finder AppleScript timeouts on headless macOS runners).
           cp -a "${APP_BUNDLE}" "${DMG_STAGE}/Unbind.app"
           codesign --verify --deep --strict "${DMG_STAGE}/Unbind.app"
           ln -s /Applications "${DMG_STAGE}/Applications"
-          hdiutil create -volname "Unbind" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${OUT_DIR}/${DMG_NAME}"
+          hdiutil create -volname "Unbind" -srcfolder "${DMG_STAGE}" -ov -format ULMO "${OUT_DIR}/${DMG_NAME}"
           rm -rf "${DMG_STAGE}"
 
           COPYFILE_DISABLE=1 tar -C "target/release/bundle/macos" -czf "${OUT_DIR}/${TARBALL_NAME}" "Unbind.app"
@@ -529,7 +537,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
