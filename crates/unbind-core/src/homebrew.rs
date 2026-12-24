@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+#[cfg(not(windows))]
 const BREW_WHICH_TIMEOUT: Duration = Duration::from_secs(5);
 const BREW_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const BREW_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
