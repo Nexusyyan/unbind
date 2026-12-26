@@ -400,8 +400,25 @@ pub fn hide_tray_menu(app: &AppHandle) {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn set_macos_dock_visible(app: &AppHandle, visible: bool) {
+    let policy = if visible {
+        tauri::ActivationPolicy::Regular
+    } else {
+        tauri::ActivationPolicy::Accessory
+    };
+    if let Err(err) = app.set_activation_policy(policy) {
+        tracing::warn!(visible, error = %err, "failed updating macOS activation policy");
+    }
+}
+
 pub fn show_main_window(app: &AppHandle) {
     hide_tray_menu(app);
+    #[cfg(target_os = "macos")]
+    {
+        set_macos_dock_visible(app, true);
+        let _ = app.show();
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();

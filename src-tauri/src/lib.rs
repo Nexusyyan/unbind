@@ -330,6 +330,8 @@ pub fn run_with_storage(storage: AppStorage, initial_cli_action: Option<CliActio
                 if hide_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
+                    #[cfg(target_os = "macos")]
+                    tray::set_macos_dock_visible(window.app_handle(), false);
                     tray::update_tray_tooltip(window.app_handle());
                     if let Some(state) = window.try_state::<AppState>() {
                         update_gui_runtime_state(window.app_handle(), &state);
