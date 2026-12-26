@@ -35,8 +35,8 @@ default = ["mcp"]
 mcp = ["dep:rmcp", "dep:anyhow"]
 
 [target.'cfg(windows)'.dependencies]
-window-vibrancy = "0.8"
-windows = { version = "0.58", features = [
+window-vibrancy = "0.9"
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",
@@ -54,4 +54,4 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
