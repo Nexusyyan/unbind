@@ -20,6 +20,16 @@ on:
         required: false
         type: boolean
         default: false
+      skip_macos:
+        description: 'Skip hosted macOS build (Plan B hybrid: build & upload macOS locally)'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Publish GitHub Release as Draft (forced true when skip_macos=true)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -265,6 +275,7 @@ jobs:
 
   build-macos:
     name: Build macOS Release (aarch64)
+    if: ${{ inputs.skip_macos != true }}
     runs-on: macos-latest
     defaults:
       run:
@@ -527,7 +538,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-windows, build-macos]
-    if: ${{ inputs.dry_run != true }}
+    if: ${{ always() && !cancelled() && inputs.dry_run != true && needs.build-windows.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -548,6 +559,7 @@ jobs:
           path: release-artifacts
 
       - name: Download macOS artifacts
+        if: ${{ needs.build-macos.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: unbind-macos
@@ -563,17 +575,32 @@ jobs:
           STANDALONE_EXE: ${{ needs.build-windows.outputs.standalone_exe }}
           MACOS_DMG: ${{ needs.build-macos.outputs.macos_dmg }}
           MACOS_TARBALL: ${{ needs.build-macos.outputs.macos_tarball }}
+          SKIP_MACOS: ${{ inputs.skip_macos == true }}
+          IS_DRAFT: ${{ inputs.draft == true || inputs.skip_macos == true }}
         run: |
           set -euo pipefail
 
-          if [[ "${WIN_TAG}" != "${MAC_TAG}" ]]; then
+          if [[ -n "${MAC_TAG}" && "${WIN_TAG}" != "${MAC_TAG}" ]]; then
             echo "Tag mismatch between Windows (${WIN_TAG}) and macOS (${MAC_TAG})" >&2
             exit 1
           fi
           TAG="${WIN_TAG}"
 
+          if [[ -z "${MACOS_DMG}" ]]; then
+            MACOS_DMG="unbind-${TAG}-aarch64-macos.dmg"
+          fi
+          if [[ -z "${MACOS_TARBALL}" ]]; then
+            MACOS_TARBALL="unbind-${TAG}-aarch64-macos.app.tar.gz"
+          fi
+
           OUT_DIR="release-artifacts"
-          for f in "${PORTABLE_ZIP}" "${STANDALONE_EXE}" "${MACOS_DMG}" "${MACOS_TARBALL}"; do
+          if [[ "${SKIP_MACOS}" == "true" ]]; then
+            REQUIRED=("${PORTABLE_ZIP}" "${STANDALONE_EXE}")
+          else
+            REQUIRED=("${PORTABLE_ZIP}" "${STANDALONE_EXE}" "${MACOS_DMG}" "${MACOS_TARBALL}")
+          fi
+
+          for f in "${REQUIRED[@]}"; do
             if [[ ! -f "${OUT_DIR}/${f}" ]]; then
               echo "Missing expected release artifact: ${OUT_DIR}/${f}" >&2
               exit 1
@@ -582,13 +609,23 @@ jobs:
 
           (
             cd "${OUT_DIR}"
-            sha256sum "${PORTABLE_ZIP}" "${STANDALONE_EXE}" "${MACOS_DMG}" "${MACOS_TARBALL}" > SHA256SUMS.txt
+            sha256sum "${REQUIRED[@]}" > SHA256SUMS.txt
           )
 
-          ZIP_SHA256="$(awk -v f="${PORTABLE_ZIP}" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
-          EXE_SHA256="$(awk -v f="${STANDALONE_EXE}" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
-          DMG_SHA256="$(awk -v f="${MACOS_DMG}" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
-          TAR_SHA256="$(awk -v f="${MACOS_TARBALL}" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
+          get_hash() {
+            local h
+            h="$(awk -v f="$1" '$2 == f { print $1 }' "${OUT_DIR}/SHA256SUMS.txt")"
+            if [[ -n "${h}" ]]; then
+              printf '%s' "${h}"
+            else
+              printf '__SHA256_%s__' "$1"
+            fi
+          }
+
+          ZIP_SHA256="$(get_hash "${PORTABLE_ZIP}")"
+          EXE_SHA256="$(get_hash "${STANDALONE_EXE}")"
+          DMG_SHA256="$(get_hash "${MACOS_DMG}")"
+          TAR_SHA256="$(get_hash "${MACOS_TARBALL}")"
 
           echo "Unified SHA256SUMS.txt:"
           cat "${OUT_DIR}/SHA256SUMS.txt"
@@ -695,20 +732,26 @@ jobs:
           fs.writeFileSync("release-notes.md", changelogLines.join("\n") + "\n" + downloads, "utf8");
           EOF
 
-          ASSETS=(
+          CANDIDATES=(
             "${OUT_DIR}/${PORTABLE_ZIP}"
             "${OUT_DIR}/${STANDALONE_EXE}"
             "${OUT_DIR}/${MACOS_DMG}"
             "${OUT_DIR}/${MACOS_TARBALL}"
             "${OUT_DIR}/SHA256SUMS.txt"
           )
+          ASSETS=()
+          for f in "${CANDIDATES[@]}"; do
+            if [[ -f "${f}" ]]; then
+              ASSETS+=("${f}")
+            fi
+          done
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists; uploading updated assets..."
             gh release upload "${TAG}" "${ASSETS[@]}" --clobber
             gh release edit "${TAG}" --title "Unbind ${TAG}" --notes-file release-notes.md
           else
-            echo "Creating GitHub Release ${TAG}..."
+            echo "Creating GitHub Release ${TAG} (draft=${IS_DRAFT})..."
             CREATE_ARGS=(
               release create "${TAG}"
               "${ASSETS[@]}"
@@ -716,6 +759,9 @@ jobs:
               --notes-file release-notes.md
               --target "${GITHUB_SHA}"
             )
+            if [[ "${IS_DRAFT}" == "true" ]]; then
+              CREATE_ARGS+=(--draft)
+            fi
             if [[ "${TAG}" == *-* ]]; then
               CREATE_ARGS+=(--prerelease)
             fi
