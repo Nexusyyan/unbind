@@ -4792,7 +4792,7 @@ dependencies = [
 
 [[package]]
 name = "unbind"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4821,7 +4821,7 @@ dependencies = [
 
 [[package]]
 name = "unbind-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
